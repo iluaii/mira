@@ -16,7 +16,7 @@ typedef struct {
  *   [15:0]  behaviour              — feedback, how windows act
  * so the same seed is always the same scene, and two seeds can be crossed.
  */
-enum { GEN_CAT_ABSTRACT, GEN_CAT_WALL, GEN_CAT_SIM };
+enum { GEN_CAT_ABSTRACT, GEN_CAT_WALL, GEN_CAT_SIM, GEN_CAT_SPACE, GEN_CAT_COUNT };
 
 int gen_kind_count(void);
 const char *gen_kind_name(int kind);

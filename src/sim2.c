@@ -62,6 +62,13 @@ struct Sim2 {
     float emit[4][3];       /* x, speed, phase */
     int nemit;
     float hole;
+
+    /* collision */
+    double cx[2][3], cv[2][3], cm[2];
+    float view[9];
+    double sim_t, end_t;
+    float fade, eps2, zoom, tscale;
+    GLuint p_cdraw;
 };
 
 /* ======================= lenia ======================= */
@@ -614,6 +621,245 @@ static void sand_frame(Sim2 *s, Gfx *g, int slot, const FrameIn *in, float dt) {
     draw();
 }
 
+/* ======================= colliding galaxies =======================
+ * Toomre & Toomre's restricted problem: two massive cores fly past each other
+ * on a near-parabolic orbit, and tens of thousands of massless stars that
+ * circled each core feel both. Tides pull out bridges and long tails. */
+
+static const char *COL_COMP =
+    "#version 310 es\n"
+    "precision highp float;\n"
+    "layout(local_size_x=256)in;\n"
+    "struct P{vec4 a;vec4 b;};\n"
+    "layout(std430,binding=0)buffer B{P p[];};\n"
+    "uniform int uN,uSub;uniform float uDt,uEps2;uniform vec4 uC0[4];uniform vec4 uC1[4];\n"
+    "vec3 acc(vec3 x,vec4 c){vec3 d=c.xyz-x;float r2=dot(d,d)+uEps2;return d*c.w/(r2*sqrt(r2));}\n"
+    "void main(){uint i=gl_GlobalInvocationID.x;if(int(i)>=uN)return;\n"
+    " vec3 x=p[i].a.xyz,v=p[i].b.xyz;\n"
+    " for(int k=0;k<4;k++){if(k>=uSub)break;v+=(acc(x,uC0[k])+acc(x,uC1[k]))*uDt;x+=v*uDt;}\n"
+    " p[i].a.xyz=x;p[i].b.xyz=v;}\n";
+
+static const char *COL_VS =
+    "#version 300 es\n"
+    "precision highp float;precision highp int;\n"
+    "layout(location=0)in vec4 a;layout(location=1)in vec4 b;\n"
+    "uniform mat3 uView;uniform float uZoom,uAsp,uSize,uFade;uniform vec3 uCol[4];\n"
+    "out vec3 vc;\n"
+    "void main(){vec3 q=uView*a.xyz;vec2 s=q.xy*uZoom;s.x/=uAsp;gl_Position=vec4(s,0.,1.);gl_PointSize=uSize;\n"
+    " int g=int(a.w);vc=mix(uCol[g*2],uCol[g*2+1],clamp(b.w,0.,1.))*uFade;}\n";
+
+static const char *COL_FS =
+    "#version 300 es\n"
+    "precision highp float;in vec3 vc;out vec4 o;\n"
+    "void main(){vec2 q=gl_PointCoord-.5;float d=length(q)*2.;float a=exp(-d*d*4.);o=vec4(vc*a,a);}\n";
+
+static const char *COL_SHOW = FS_HEAD
+    "uniform sampler2D uS;uniform vec4 uCore[2];uniform vec3 uCC[2];\n"
+    "void main(){vec2 uv=gl_FragCoord.xy/uRes;vec3 t=texture(uS,uv).rgb;vec3 m=1.-exp(-t*1.3);\n"
+    " vec3 c=wall(uv,3.)*.05+m;float asp=uRes.x/uRes.y;\n"
+    " for(int i=0;i<2;i++){vec2 d=(uv-uCore[i].xy)*vec2(asp,1.);float r2=dot(d,d);"
+    "c+=uCC[i]*(exp(-r2*3000.)*1.2+exp(-r2*250.)*.35)*uCore[i].z;}\n"
+    " vec2 sq=gl_FragCoord.xy*.35;vec2 si=floor(sq);c+=step(.995,h21(si))*.5*exp(-length(fract(sq)-.5)*6.);\n"
+    " o=vec4(c,1.);}\n";
+
+static void rot3(float m[9], float ax, float ay, float az) {
+    float cx = cosf(ax), sx = sinf(ax), cy = cosf(ay), sy = sinf(ay), cz = cosf(az), sz = sinf(az);
+    /* Rz * Ry * Rx, column-major for GLSL */
+    float r[9] = {cz * cy, sz * cy, -sy,
+                  cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx,
+                  cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx};
+    memcpy(m, r, sizeof r);
+}
+
+static void col_init(Sim2 *s) {
+    float m2 = rr(&s->r, 0.35f, 1.0f);
+    s->cm[0] = 1;
+    s->cm[1] = m2;
+    s->eps2 = 0.0025f;
+    /* parabolic encounter in the xy plane, centre of mass at rest at the origin */
+    double rp = rr(&s->r, 0.5f, 1.0f), r0 = rr(&s->r, 2.4f, 3.2f), M = 1 + m2;
+    /* on a parabola r = 2rp/(1+cos f): start at r0 on the incoming side */
+    double cf = 2 * rp / r0 - 1, f = -acos(cf < -1 ? -1 : cf > 1 ? 1 : cf);
+    double x = r0 * cos(f), y = r0 * sin(f);
+    /* a little under escape speed: they pass, swing back and merge */
+    double v = sqrt(2 * M / r0) * rr(&s->r, 0.72f, 0.88f);
+    /* velocity direction of a parabola at true anomaly f: angle f/2 + pi/2 from... use the derivative */
+    double vx = -sin(f), vy = cos(f) + 1;
+    double vl = sqrt(vx * vx + vy * vy);
+    vx = vx / vl * v;
+    vy = vy / vl * v;
+    double rel[3] = {x, y, 0}, relv[3] = {vx, vy, 0};
+    for (int k = 0; k < 3; k++) {
+        s->cx[0][k] = -rel[k] * m2 / M;
+        s->cx[1][k] = rel[k] * 1 / M;
+        s->cv[0][k] = -relv[k] * m2 / M;
+        s->cv[1][k] = relv[k] * 1 / M;
+    }
+    float *d = malloc((size_t)s->n * 8 * sizeof(float));
+    int n0 = (int)(s->n / (1 + m2 * 0.8f));
+    for (int g = 0; g < 2; g++) {
+        float tilt[9];
+        rot3(tilt, rr(&s->r, -1.4f, 1.4f), rr(&s->r, -1.4f, 1.4f), rr(&s->r, 0, 6.28f));
+        float spin = rf(&s->r) < 0.75f ? 1 : -1;   /* mostly prograde: those make the long tails */
+        float rmax = g == 0 ? rr(&s->r, 0.5f, 0.8f) : rr(&s->r, 0.35f, 0.7f) * sqrtf(m2);
+        int from = g == 0 ? 0 : n0, to = g == 0 ? n0 : s->n;
+        for (int i = from; i < to; i++) {
+            float u = rf(&s->r);
+            float rad = rmax * (0.06f + 0.94f * sqrtf(u));
+            float th = rf(&s->r) * 6.2831853f;
+            float px = rad * cosf(th), py = rad * sinf(th), pz = rr(&s->r, -0.01f, 0.01f);
+            double mm = s->cm[g], r2 = (double)rad * rad + s->eps2;
+            float vc = (float)sqrt(mm * rad * rad / (r2 * sqrt(r2)));
+            float vxl = -sinf(th) * vc * spin, vyl = cosf(th) * vc * spin;
+            float P[3] = {px, py, pz}, V[3] = {vxl, vyl, 0}, Pw[3], Vw[3];
+            for (int k = 0; k < 3; k++) {
+                Pw[k] = tilt[k] * P[0] + tilt[3 + k] * P[1] + tilt[6 + k] * P[2];
+                Vw[k] = tilt[k] * V[0] + tilt[3 + k] * V[1] + tilt[6 + k] * V[2];
+            }
+            float *q = d + (size_t)i * 8;
+            q[0] = (float)s->cx[g][0] + Pw[0]; q[1] = (float)s->cx[g][1] + Pw[1]; q[2] = (float)s->cx[g][2] + Pw[2];
+            q[3] = (float)g;
+            q[4] = (float)s->cv[g][0] + Vw[0]; q[5] = (float)s->cv[g][1] + Vw[1]; q[6] = (float)s->cv[g][2] + Vw[2];
+            q[7] = rad / rmax;
+        }
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, s->buf[0]);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)s->n * 32, d);
+    free(d);
+    rot3(s->view, rr(&s->r, -0.9f, 0.9f), rr(&s->r, -0.5f, 0.5f), rr(&s->r, 0, 6.28f));
+    s->sim_t = 0;
+    s->end_t = rr(&s->r, 16, 24);
+    s->zoom = rr(&s->r, 0.42f, 0.58f);
+    s->fade = 0;
+    pal_make(&s->r, s->pal, 8);
+    /* young blue outskirts, old golden centres */
+    float warm[2][3] = {{1, .82f, .55f}, {1, .7f, .5f}}, cool[2][3] = {{.55f, .7f, 1}, {.8f, .6f, 1}};
+    for (int g = 0; g < 2; g++)
+        for (int k = 0; k < 3; k++) {
+            s->pal[g * 2][k] = warm[g][k] * 0.6f + s->pal[g * 2][k] * 0.4f;
+            s->pal[g * 2 + 1][k] = cool[g][k] * 0.7f + s->pal[g * 2 + 1][k] * 0.3f;
+        }
+}
+
+static int col_create(Sim2 *s, Gfx *g, const Config *cfg, char *desc, size_t dn) {
+    if (!g->es31) return -1;
+    char err[4096];
+    s->p_comp = gfx_program(NULL, COL_COMP, err, sizeof err);
+    if (!s->p_comp) { fprintf(stderr, "mira: collision compute: %s\n", err); return -1; }
+    s->p_cdraw = gfx_program(COL_VS, COL_FS, err, sizeof err);
+    if (!s->p_cdraw) { fprintf(stderr, "mira: collision draw: %s\n", err); return -1; }
+    s->p_fade = prog(PART_FADE);
+    s->p_show = prog(COL_SHOW);
+    if (!s->p_fade || !s->p_show) return -1;
+    s->n = 1024 * (40 + (int)(rf(&s->r) * 40));
+    glGenBuffers(1, s->buf);
+    glGenVertexArrays(1, s->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, s->buf[0]);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)s->n * 32, NULL, GL_DYNAMIC_COPY);
+    glBindVertexArray(s->vao[0]);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 32, (void *)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 32, (void *)16);
+    glBindVertexArray(g->vao);
+    s->size = rr(&s->r, 2.5f, 4) * g->rh / 1536.0f * 2;
+    s->decay = rr(&s->r, 0.5f, 0.75f);
+    s->tscale = rr(&s->r, 0.25f, 0.4f);
+    pair_make(&s->trail, g->rw / 2, g->rh / 2, NULL);
+    col_init(s);
+    snprintf(desc, dn, "collision | %d stars | mass ratio %.2f", s->n, s->cm[1]);
+    return 0;
+}
+
+static void col_frame(Sim2 *s, Gfx *g, int slot, const FrameIn *in, float dt) {
+    float bass = in->audio[0] * in->react[0];
+    double h = fmin(dt, 1.0 / 20) * s->tscale * (1 + bass * 0.5 + in->energy * 0.3) / 4;
+    float c0[16], c1[16];
+    for (int k = 0; k < 4; k++) {
+        /* cores: leapfrog, the same small steps the stars take */
+        double d[3], r2 = s->eps2;
+        for (int j = 0; j < 3; j++) { d[j] = s->cx[1][j] - s->cx[0][j]; r2 += d[j] * d[j]; }
+        double inv = 1 / (r2 * sqrt(r2));
+        for (int j = 0; j < 3; j++) {
+            s->cv[0][j] += d[j] * s->cm[1] * inv * h;
+            s->cv[1][j] -= d[j] * s->cm[0] * inv * h;
+        }
+        for (int c = 0; c < 2; c++)
+            for (int j = 0; j < 3; j++) s->cx[c][j] += s->cv[c][j] * h;
+        for (int j = 0; j < 3; j++) { c0[k * 4 + j] = (float)s->cx[0][j]; c1[k * 4 + j] = (float)s->cx[1][j]; }
+        c0[k * 4 + 3] = (float)s->cm[0];
+        c1[k * 4 + 3] = (float)s->cm[1];
+    }
+    s->sim_t += h * 4;
+    glUseProgram(s->p_comp);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, s->buf[0]);
+    UI(s->p_comp, "uN", s->n);
+    UI(s->p_comp, "uSub", 4);
+    U1(s->p_comp, "uDt", (float)h);
+    U1(s->p_comp, "uEps2", s->eps2);
+    glUniform4fv(glGetUniformLocation(s->p_comp, "uC0"), 4, c0);
+    glUniform4fv(glGetUniformLocation(s->p_comp, "uC1"), 4, c1);
+    glDispatchCompute((GLuint)((s->n + 255) / 256), 1, 1);
+    glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+
+    /* fade in at the start, out at the end, then a new encounter */
+    if (s->sim_t < s->end_t) s->fade = fminf(1, s->fade + dt / 3);
+    else {
+        s->fade -= dt / 3;
+        if (s->fade <= 0) col_init(s);
+    }
+    /* the camera turns slowly round the scene */
+    float v[9], turn[9];
+    rot3(turn, 0, s->t * 0.02f, 0);
+    for (int c = 0; c < 3; c++)
+        for (int rr_ = 0; rr_ < 3; rr_++) {
+            float acc = 0;
+            for (int k = 0; k < 3; k++) acc += s->view[k * 3 + rr_] * turn[c * 3 + k];
+            v[c * 3 + rr_] = acc;
+        }
+    glBindVertexArray(g->vao);
+    pw(&s->trail);
+    glUseProgram(s->p_fade);
+    U2(s->p_fade, "uRes", (float)s->trail.w, (float)s->trail.h);
+    bindt(s->p_fade, "uS", 0, pr(&s->trail));
+    U1(s->p_fade, "uDecay", s->decay);
+    draw();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glUseProgram(s->p_cdraw);
+    glUniformMatrix3fv(glGetUniformLocation(s->p_cdraw, "uView"), 1, GL_FALSE, v);
+    U1(s->p_cdraw, "uZoom", s->zoom);
+    U1(s->p_cdraw, "uAsp", s->asp);
+    U1(s->p_cdraw, "uSize", s->size);
+    U1(s->p_cdraw, "uFade", s->fade * 0.22f);
+    upal(s->p_cdraw, "uCol", s->pal, 4);
+    glBindVertexArray(s->vao[0]);
+    glDrawArrays(GL_POINTS, 0, s->n);
+    glDisable(GL_BLEND);
+    pswap(&s->trail);
+    glBindVertexArray(g->vao);
+
+    float core[8];
+    for (int c = 0; c < 2; c++) {
+        float q[3];
+        for (int r_ = 0; r_ < 3; r_++)
+            q[r_] = v[r_] * (float)s->cx[c][0] + v[3 + r_] * (float)s->cx[c][1] + v[6 + r_] * (float)s->cx[c][2];
+        core[c * 4 + 0] = q[0] * s->zoom / s->asp * 0.5f + 0.5f;
+        core[c * 4 + 1] = q[1] * s->zoom * 0.5f + 0.5f;
+        core[c * 4 + 2] = s->fade * (float)(c == 0 ? 1 : sqrt(s->cm[1]));
+        core[c * 4 + 3] = 0;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g->fbo_scene[slot]);
+    glViewport(0, 0, g->rw, g->rh);
+    glUseProgram(s->p_show);
+    common_uniforms(s->p_show, g, in, g->rw, g->rh);
+    bindt(s->p_show, "uS", 0, pr(&s->trail));
+    glUniform4fv(glGetUniformLocation(s->p_show, "uCore"), 2, core);
+    float cc[6] = {1, .85f, .6f, 1, .78f, .55f};
+    glUniform3fv(glGetUniformLocation(s->p_show, "uCC"), 2, cc);
+    draw();
+}
+
 /* ======================= common ======================= */
 
 Sim2 *sim2_create(Gfx *g, int which, uint64_t seed, const Config *cfg, char *desc, size_t dn) {
@@ -623,9 +869,10 @@ Sim2 *sim2_create(Gfx *g, int which, uint64_t seed, const Config *cfg, char *des
     s->r.s = seed ^ 0xC0FFEE5EED5ULL;
     for (int i = 0; i < 3; i++) rn(&s->r);
     glBindVertexArray(g->vao);
-    int rc = which == SIM_LENIA ? le_create(s, g, cfg, desc, dn)
-           : which == SIM_SAND  ? sand_create(s, g, cfg, desc, dn)
-                                : part_create(s, g, cfg, desc, dn);
+    int rc = which == SIM_LENIA   ? le_create(s, g, cfg, desc, dn)
+           : which == SIM_SAND    ? sand_create(s, g, cfg, desc, dn)
+           : which == SIM_COLLIDE ? col_create(s, g, cfg, desc, dn)
+                                  : part_create(s, g, cfg, desc, dn);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindVertexArray(g->vao);
     if (rc != 0) { sim2_destroy(s); return NULL; }
@@ -636,6 +883,7 @@ void sim2_frame(Sim2 *s, Gfx *g, int slot, const FrameIn *in, float dt) {
     s->t += dt;
     if (s->which == SIM_LENIA) le_frame(s, g, slot, in, dt);
     else if (s->which == SIM_SAND) sand_frame(s, g, slot, in, dt);
+    else if (s->which == SIM_COLLIDE) col_frame(s, g, slot, in, dt);
     else part_frame(s, g, slot, in, dt);
 }
 
@@ -646,7 +894,12 @@ void sim2_destroy(Sim2 *s) {
     if (s->mass_tex) { glDeleteTextures(1, &s->mass_tex); glDeleteFramebuffers(1, &s->mass_fbo); }
     if (s->buf[0]) glDeleteBuffers(2, s->buf);
     if (s->vao[0]) glDeleteVertexArrays(2, s->vao);
-    GLuint progs[] = {s->p_step, s->p_show, s->p_mass, s->p_fill, s->p_comp, s->p_draw, s->p_fade};
+    if (s->which == SIM_COLLIDE) {
+        if (s->buf[0]) glDeleteBuffers(1, s->buf);
+        if (s->vao[0]) glDeleteVertexArrays(1, s->vao);
+        s->buf[0] = s->vao[0] = 0;
+    }
+    GLuint progs[] = {s->p_step, s->p_show, s->p_mass, s->p_fill, s->p_comp, s->p_draw, s->p_fade, s->p_cdraw};
     for (size_t i = 0; i < sizeof progs / sizeof progs[0]; i++) if (progs[i]) glDeleteProgram(progs[i]);
     free(s);
 }

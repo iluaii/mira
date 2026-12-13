@@ -29,6 +29,14 @@ assemble; **flock** — boids, murmurations that swirl round the windows and
 scatter on beats; **sand** — the wallpaper crumbles into sand, piles up on
 shelves at the tops of windows, and drains away.
 
+**Space** is a group of its own (`mira off space` hides it): drifting
+**nebulae** of glowing gas and dark dust, turning spiral **galaxies**, **mira**
+— the star this is named after, a pulsing red giant with its bow shock, its
+13-light-year tail and a white dwarf feeding on it — the **sun** close up with
+granulation, sunspots and prominences, **aurora** over mountains or a lake, and
+**collision**: two galaxies of tens of thousands of stars meeting under real
+gravity, pulling out tidal tails and merging.
+
 Over any scene there can be **weather**: snow that settles in drifts on the
 tops of the other monitor's windows and along the bottom, rain running down
 the glass and bending the picture, storms with lightning. `auto` follows the

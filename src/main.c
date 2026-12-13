@@ -229,11 +229,12 @@ static void start_transition(Engine *e, uint64_t seed, double now) {
 /* a kind drawn from config weights x learnt taste */
 static int pick_kind(Engine *e) {
     float w[MAX_KINDS], tot = 0;
-    int in_cat[3] = {0, 0, 0};
+    int in_cat[GEN_CAT_COUNT] = {0};
     for (int k = 0; k < gen_kind_count(); k++) in_cat[gen_kind_cat(k)]++;
     for (int k = 0; k < gen_kind_count(); k++) {
         int cat = gen_kind_cat(k);
-        float cw = cat == GEN_CAT_ABSTRACT ? e->cfg.w_abstract : cat == GEN_CAT_WALL ? e->cfg.w_wallpaper : e->cfg.w_simulation;
+        float cw = cat == GEN_CAT_ABSTRACT ? e->cfg.w_abstract : cat == GEN_CAT_WALL ? e->cfg.w_wallpaper
+                 : cat == GEN_CAT_SIM ? e->cfg.w_simulation : e->cfg.w_space;
         if (gen_is_sim(k) && SIM_NEEDS_COMPUTE(sim_index(k)) && !e->g.es31) cw = 0;
         /* a group's share does not depend on how many kinds it has */
         w[k] = fmaxf(cw, 0) * fmaxf(e->cfg.family[k], 0) * (e->cfg.taste ? e->taste[k] : 1) / in_cat[cat];
@@ -863,13 +864,13 @@ static int set_output(const char *name) {
     return 0;
 }
 
-/* mira on/off KIND|abstract|wallpaper|simulation ... */
+/* mira on/off KIND|abstract|wallpaper|simulation|space ... */
 static int switch_kinds(int argc, char **argv, bool on) {
     int bad = 0;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         int rc = -2;
-        if (!strcmp(a, "abstract") || !strcmp(a, "wallpaper") || !strcmp(a, "simulation"))
+        if (!strcmp(a, "abstract") || !strcmp(a, "wallpaper") || !strcmp(a, "simulation") || !strcmp(a, "space"))
             rc = config_set("scenes", a, on ? "1.0" : "0");
         else
             for (int k = 0; k < gen_kind_count(); k++)
@@ -878,7 +879,7 @@ static int switch_kinds(int argc, char **argv, bool on) {
         else if (rc != 0) { fprintf(stderr, "mira: cannot write %s\n", config_path()); return 1; }
         else printf("mira: %s %s\n", a, on ? "on" : "off");
     }
-    if (argc < 3) { fprintf(stderr, "usage: mira %s KIND|abstract|wallpaper|simulation ...\n", on ? "on" : "off"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: mira %s KIND|abstract|wallpaper|simulation|space ...\n", on ? "on" : "off"); return 2; }
     return bad ? 1 : 0;
 }
 
@@ -1043,7 +1044,7 @@ static void usage(void) {
            "  mira output NAME     move mira to that monitor\n"
            "  mira config [--force]  write the commented config with every setting\n"
            "  mira kinds           every kind of scene, on or off, and what mira learnt you like\n"
-           "  mira off KIND...     never show these (a kind, or abstract / wallpaper / simulation)\n"
+           "  mira off KIND...     never show these (a kind, or abstract / wallpaper / simulation / space)\n"
            "  mira on KIND...      show them again\n"
            "  mira weather MODE    auto / snow / rain / storm / off / toggle\n"
            "  mira set SECTION KEY VALUE   change any setting from the shell\n"
@@ -1130,11 +1131,12 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "kinds")) {
         float t[MAX_KINDS];
         taste_load(t);
-        const char *cats[] = {"abstract", "wallpaper", "simulation"};
+        const char *cats[] = {"abstract", "wallpaper", "simulation", "space"};
         for (int k = 0; k < gen_kind_count(); k++)
         {
             int c = gen_kind_cat(k);
-            float gw = c == GEN_CAT_ABSTRACT ? cfg.w_abstract : c == GEN_CAT_WALL ? cfg.w_wallpaper : cfg.w_simulation;
+            float gw = c == GEN_CAT_ABSTRACT ? cfg.w_abstract : c == GEN_CAT_WALL ? cfg.w_wallpaper
+                     : c == GEN_CAT_SIM ? cfg.w_simulation : cfg.w_space;
             const char *st = cfg.family[k] <= 0 || gw <= 0 ? "off" : cfg.family[k] == 1 ? "on" : "on x";
             printf("%-13s %-10s %s", gen_kind_name(k), cats[c], st);
             if (!strcmp(st, "on x")) printf("%.2g", cfg.family[k]);

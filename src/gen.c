@@ -8,6 +8,7 @@
 #include "gen.h"
 
 #include <stdarg.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,7 +181,9 @@ enum {
     F_COUNT
 };
 /* simulations are kinds too, after the shader families */
-enum { K_SLIME = F_COUNT, K_REACTION, K_FLUID, K_LENIA, K_LIFE, K_FLOCK, K_SAND, K_COUNT };
+/* new kinds go at the end, so saved seeds keep their meaning */
+enum { K_SLIME = F_COUNT, K_REACTION, K_FLUID, K_LENIA, K_LIFE, K_FLOCK, K_SAND,
+       K_NEBULA, K_GALAXY, K_MIRA, K_SUN, K_AURORA, K_COLLIDE, K_COUNT };
 #define F_ABSTRACT F_GLASS
 static const char *family_names[F_COUNT] = {
     "warp", "voronoi", "julia", "kifs", "waves", "gyroid", "repeat",
@@ -188,9 +191,23 @@ static const char *family_names[F_COUNT] = {
     "coral", "stars",
     "glass", "ice", "blackhole", "melt", "kaleido-wall", "mosaic", "shatter", "chroma", "planet", "spill"
 };
-static const char *sim_names[K_COUNT - F_COUNT] = {"slime", "reaction", "fluid", "lenia", "life", "flock", "sand"};
+static const char *sim_names[K_COUNT - F_COUNT] = {"slime", "reaction", "fluid", "lenia", "life", "flock", "sand",
+                                                   "nebula", "galaxy", "mira", "sun", "aurora", "collision"};
 
-static int iswall(int f) { return f >= F_GLASS; }
+static int iswall(int f) { return f >= F_GLASS && f < F_COUNT; }
+static int isspace_(int f) { return f >= K_NEBULA && f <= K_AURORA; }
+/* families that return a colour rather than a field to colourise */
+static int retcol(int f) { return iswall(f) || isspace_(f); }
+static int kind_is_sim(int k) { return (k >= K_SLIME && k <= K_SAND) || k == K_COLLIDE; }
+
+/* a sky full of stars with a few bright ones, shared by the space families */
+#define SPACE_SKY \
+    "vec3 sky(vec2 p,float t){vec3 s=vec3(0.);for(int l=0;l<3;l++){float sc=18.+float(l)*22.;vec2 q=p*sc+float(l)*7.1;" \
+    "vec2 id=floor(q),g=fract(q)-.5;vec2 o=(h22(id)-.5)*.7;float h=h21(id+1.7);float d=length(g-o);" \
+    "s+=step(.93,h)*exp(-d*d*(260.+float(l)*200.))*(.7+.3*sin(t*3.+h*50.))*mix(vec3(1.,.85,.7),vec3(.7,.8,1.),h21(id+4.));}\n" \
+    " vec2 q=p*3.;vec2 id=floor(q),g=fract(q)-.5-(h22(id+9.)-.5)*.6;if(h21(id+5.)>.86){float d=length(g);" \
+    "s+=vec3(1.,.95,.9)*(exp(-d*d*900.)*2.+(exp(-abs(g.x)*90.)*exp(-abs(g.y)*7.)+exp(-abs(g.y)*90.)*exp(-abs(g.x)*7.))*.25);}\n" \
+    " return s;}\n"
 static int is3d(int f) { return f == F_GYROID || f == F_REPEAT || f == F_PLANET; }
 /* busy, high-frequency pictures: tiling or long trails turn them to mush */
 static int isfine(int f) {
@@ -645,6 +662,173 @@ static void emit_family(Sb *b, Rng *r, int fam) {
             rr(r, 0.15f, 0.45f), rr(r, 4, 12));
         break;
     }
+    case K_NEBULA: {
+        static const float pals[4][9] = {
+            {.95f, .22f, .35f, .15f, .55f, .72f, 1, .9f, .75f},   /* hydrogen red and oxygen teal */
+            {.9f, .58f, .25f, .2f, .45f, .65f, 1, .95f, .85f},    /* gold and blue, the pillars */
+            {.25f, .42f, .95f, .6f, .4f, .92f, .9f, .95f, 1},    /* a reflection nebula */
+            {.72f, .22f, .82f, .98f, .5f, .3f, 1, 1, 1},         /* violet and orange */
+        };
+        const float *c = pals[ri(r, 0, 3)];
+        float th = rr(r, 0.42f, 0.55f);
+        sbf(b, "%s", SPACE_SKY);
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;p*=rot(t*.01);vec2 dr=vec2(t*.03,t*.012);\n"
+            " vec3 bg=sky(p+dr*.3,uT)*.8;float tr=1.;vec3 acc=vec3(0.);\n"
+            " for(int i=0;i<5;i++){float z=float(i)*.2;vec2 q=p*(%.4f+z*.6)+dr*(1.+z)+vec2(z*7.,z*3.);\n"
+            "  q+=(vec2(fbm(q*.9+z*4.),fbm(q*.9+z*4.+11.))-.5)*%.4f;\n"
+            "  float g=fbm(q*%.4f);float d=smoothstep(%.4f,%.4f,g);\n"
+            "  float hu=fbm(q*1.7+21.);\n"
+            "  vec3 em=mix(vec3(%.3f,%.3f,%.3f),vec3(%.3f,%.3f,%.3f),smoothstep(.3,.7,hu));\n"
+            "  em=mix(em,vec3(%.3f,%.3f,%.3f),smoothstep(.62,.9,g)*.6);\n"
+            "  float dust=smoothstep(.5,.75,fbm(q*2.6+40.+z));\n"
+            "  acc+=em*d*tr*(.6-z*.07)*(1.+uAudio.x*uReact.x*.3);\n"
+            "  tr*=1.-dust*%.4f;}\n"
+            " return (bg*tr+acc)*%.4f;}\n",
+            rr(r, 0.4f, 1.0f), rr(r, 0.7f, 1.3f), rr(r, 0.8f, 2.0f), rr(r, 1.2f, 2.2f), th, th + 0.35f,
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], rr(r, 0.25f, 0.5f), rr(r, 1.1f, 1.5f));
+        break;
+    }
+    case K_GALAXY: {
+        sbf(b, "%s", SPACE_SKY);
+        int arms = ri(r, 2, 4);
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;vec3 col=sky(p,uT)*.7;\n"
+            " vec2 g=(p-vec2(%.4f,%.4f))*rot(%.4f);g.y/=%.4f;g/=%.4f;\n"
+            " float r=length(g);vec2 q=g*rot(-t*%.4f/(r+.25));\n"
+            " float a=atan(q.y,q.x),lr=log(r+.02);\n"
+            " float arm=pow(.5+.5*cos(%d.*a-lr*%.4f),%.4f);\n"
+            " float lane=pow(.5+.5*cos(%d.*a-lr*%.4f+.55),%.4f);\n"
+            " float disk=exp(-r*%.4f),bul=exp(-r*r*%.4f);\n"
+            " float n=fbm(q*7.),clump=pow(fbm(q*16.+3.),3.)*4.;\n"
+            " col+=vec3(1.,.84,.6)*bul*1.5;\n"
+            " col+=mix(vec3(.5,.62,1.),vec3(.95,.88,1.),n)*arm*disk*(.55+.7*n);\n"
+            " col+=vec3(1.,.35,.55)*clump*arm*disk*.6*(1.+uAudio.z*uReact.y);\n"
+            " col*=1.-lane*disk*smoothstep(.3,.7,n)*%.4f*(1.-bul);\n"
+            " col+=vec3(.6,.7,1.)*disk*.07;\n"
+            " return col;}\n",
+            rr(r, 0.4f, 1.0f), rr(r, -0.4f, 0.4f), rr(r, -0.15f, 0.15f), rr(r, 0, 3.14f), rr(r, 0.35f, 1.0f),
+            rr(r, 0.9f, 1.4f), rr(r, 0.15f, 0.4f), arms, rr(r, 2.5f, 4.5f), rr(r, 2.5f, 5), arms,
+            rr(r, 2.5f, 4.5f), rr(r, 4, 8), rr(r, 2.2f, 4), rr(r, 18, 40), rr(r, 0.5f, 0.85f));
+        break;
+    }
+    case K_MIRA: {
+        /* the star itself: a pulsing red giant ploughing through space, a bow shock
+           ahead of it, its tail behind, and a white dwarf feeding on it */
+        sbf(b, "%s", SPACE_SKY);
+        float dx = rr(r, -1, 1), dy = rr(r, -0.4f, 0.4f);
+        if (fabsf(dx) < 0.4f) dx = dx < 0 ? -0.7f : 0.7f;
+        float R = rr(r, 0.18f, 0.32f);
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;vec3 col=sky(p,uT)*.7;\n"
+            " vec2 c=vec2(%.4f,%.4f);float pu=.5+.5*sin(t*%.4f);float R=%.4f*(1.+.07*pu+uAudio.x*uReact.x*.05);\n"
+            " vec2 d=p-c;float r=length(d);vec2 dir=normalize(vec2(%.4f,%.4f));\n"
+            " vec2 tq=vec2(dot(d,-dir),dot(d,vec2(-dir.y,dir.x)));\n"
+            " {float tx=max(tq.x,0.);float w=R*1.1+tx*%.4f;float n=fbm(vec2(tx*3.-t*.5,tq.y*5./w)+7.);\n"
+            "  float tail=exp(-tq.y*tq.y/(w*w))*exp(-tx*%.4f)*(.35+n)*smoothstep(-R*.6,R*1.2,tq.x);\n"
+            "  col+=vec3(.42,.58,1.)*tail*%.4f*smoothstep(R*.9,R*1.8,r);}\n"
+            " float fr=dot(d,dir)/max(r,1e-3);float bs=exp(-pow((r-R*%.4f)/(R*.22),2.))*smoothstep(.1,1.,fr);\n"
+            " col+=vec3(.5,.7,1.)*bs*(.4+.6*fbm(d*8.+t*.2))*.7;\n"
+            " col+=mix(vec3(1.,.3,.1),vec3(1.,.5,.2),pu)*exp(-max(r-R,0.)*%.4f)*step(R,r)*.8;\n"
+            " vec2 wc=c+R*%.4f*vec2(cos(t*.08+%.4f),sin(t*.08+%.4f));vec2 ab=wc-c;\n"
+            " float h=clamp(dot(d,ab)/dot(ab,ab),0.,1.);vec2 nn=vec2(-ab.y,ab.x);\n"
+            " float sd=length(d-ab*h-nn*sin(h*3.14)*.12*h);\n"
+            " col+=vec3(1.,.55,.3)*exp(-sd*sd*1500.)*smoothstep(.3,.9,h)*%.4f;\n"
+            " vec2 wd=p-wc;float wr=length(wd);col+=vec3(.75,.88,1.)*(exp(-wr*wr*5000.)*3.+exp(-wr*50.)*.35);\n"
+            " if(r<R){vec3 n=vec3(d/R,sqrt(max(1.-r*r/(R*R),0.)));\n"
+            "  vec2 sp=vec2(atan(n.x,n.z)+t*.04,asin(clamp(n.y,-1.,1.)));\n"
+            "  float ce=fbm(sp*2.5+t*.07)*.6+fbm(sp*8.-t*.1)*.4;\n"
+            "  vec3 hot=mix(vec3(.7,.1,.03),vec3(1.,.55,.22),pu);\n"
+            "  col=hot*(.3+1.*ce)*pow(n.z,.55)*(1.1+pu*.6);}\n"
+            " return col;}\n",
+            rr(r, 0.4f, 1.0f), rr(r, -0.5f, 0.5f) - dx * 0.35f, rr(r, -0.25f, 0.25f), rr(r, 0.4f, 0.9f), R, dx, dy,
+            rr(r, 0.12f, 0.3f), rr(r, 0.25f, 0.6f), rr(r, 0.9f, 1.6f), rr(r, 2.2f, 3.2f), rr(r, 10, 25),
+            rr(r, 2.2f, 3.5f), rr(r, 0, 6.28f), rr(r, 0, 6.28f), rf(r) < 0.7f ? rr(r, 0.4f, 0.9f) : 0.0f);
+        break;
+    }
+    case K_SUN: {
+        static const float pals[4][6] = {
+            {1, .42f, .08f, 1, .78f, .38f},     /* white light */
+            {.9f, .14f, .04f, 1, .36f, .1f},    /* hydrogen alpha */
+            {1, .72f, .18f, .95f, .58f, .14f},  /* ultraviolet gold */
+            {.2f, .78f, .68f, .35f, .95f, .82f} /* ultraviolet teal */
+        };
+        int pi = ri(r, 0, 3);
+        const float *c = pals[pi];
+        float R = rr(r, 1.6f, 3.0f), cap = rr(r, -0.35f, 0.3f), cx = rr(r, -0.6f, 0.6f);
+        sbf(b, "%s", SPACE_SKY);
+        sbf(b,
+            "vec2 vor(vec2 p,float t){vec2 i=floor(p),f=fract(p);float d1=8.,d2=8.;"
+            "for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 g=vec2(x,y);vec2 o=h22(i+g);o=.5+.4*sin(t+o*6.28);"
+            "float d=length(g+o-f);if(d<d1){d2=d1;d1=d;}else if(d<d2)d2=d;}return vec2(d1,d2);}\n"
+            "vec3 base(vec2 p){float t=uT*%.4f;vec3 C1=vec3(%.3f,%.3f,%.3f),C2=vec3(%.3f,%.3f,%.3f);\n"
+            " vec2 c=vec2(%.4f,%.4f);float R=%.4f;vec2 d=p-c;float r=length(d);float h=r-R;vec3 col;\n"
+            " if(h>0.){float a=atan(d.y,d.x);\n"
+            "  float cor=exp(-h*%.4f)*(.55+.45*fbm(vec2(a*14.,h*3.-t*.1)));\n"
+            "  float pr=0.;\n",
+            rr(r, 0.4f, 1.0f), c[0], c[1], c[2], c[3], c[4], c[5], cx, cap - R, R, rr(r, 3, 7));
+        int np = ri(r, 1, 3);
+        for (int i = 0; i < np; i++) {
+            /* an arch standing on the limb: an ellipse band, frayed */
+            float ac = 1.5708f + rr(r, -0.5f, 0.5f) / R * 2.0f;
+            sbf(b,
+                "  {float da=a-(%.4f+sin(t*.04+%.4f)*.01);float e=abs(length(vec2(da*R/%.4f,h/%.4f))-1.);"
+                "pr+=exp(-e*e*%.1f)*(.3+fbm(vec2(da*R*25.,h*18.-t*.4)+%.1f))*smoothstep(-.01,.02,h);}\n",
+                ac, rr(r, 0, 6), rr(r, 0.1f, 0.3f), rr(r, 0.08f, 0.3f), rr(r, 18, 40), rr(r, 0, 50));
+        }
+        sbf(b,
+            "  col=C1*cor*.55+mix(C1,C2,.4)*pr*1.3+sky(p,uT)*.35*smoothstep(0.,.4,h);}\n"
+            " else{vec2 v=vor(d*%.4f+vec2(t*.015,0.),t*.5);float lanes=smoothstep(0.,.09,v.y-v.x);\n"
+            "  float gran=mix(.5,1.,lanes)*(.82+.3*(1.-v.x));\n"
+            "  float mu=sqrt(max(1.-r*r/(R*R),0.));float limb=.3+.7*pow(mu,.45);\n",
+            rr(r, 22, 38));
+        int ns = ri(r, 0, 3);
+        for (int i = 0; i < ns; i++) {
+            float sx = cx + rr(r, -1.3f, 1.3f);
+            sbf(b,
+                "  {float sx=%.4f;float sy=c.y+sqrt(max(R*R-(sx-c.x)*(sx-c.x),0.))-%.4f;vec2 sd=p-vec2(sx,sy);"
+                "float rs=%.4f;float l=length(sd);float pen=smoothstep(rs,rs*.55,l),umb=smoothstep(rs*.5,rs*.3,l);"
+                "float fil=.6+.4*sin(atan(sd.y,sd.x)*40.+fbm(sd*30.)*4.);gran=mix(gran,gran*.45*fil,pen);gran=mix(gran,.07,umb);}\n",
+                sx, rr(r, 0.12f, 0.6f), rr(r, 0.03f, 0.09f));
+        }
+        sbf(b,
+            "  col=C2*gran*limb*1.35*(1.+uAudio.x*uReact.x*.15);}\n"
+            " return col;}\n");
+        break;
+    }
+    case K_AURORA: {
+        static const float pals[3][6] = {
+            {.15f, 1, .45f, .65f, .25f, .85f},  /* green below, violet above */
+            {.2f, .95f, .6f, .95f, .25f, .35f}, /* green and red */
+            {.3f, .6f, 1, .9f, .4f, .95f},      /* blue and pink */
+        };
+        const float *c = pals[ri(r, 0, 2)];
+        float hz = rr(r, -0.75f, -0.35f);
+        int lake = rf(r) < 0.5f;
+        sbf(b, "%s", SPACE_SKY);
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float hz=%.4f;vec2 q=p;bool lake=%s&&p.y<hz;\n"
+            " if(lake){q.y=2.*hz-p.y;q.x+=sin(p.y*70.+t*2.)*.004*(hz-p.y)*8.;}\n"
+            " vec3 col=mix(vec3(.02,.03,.07),vec3(.005,.01,.03),smoothstep(hz,hz+1.4,q.y))+sky(q,uT)*.85;\n"
+            " for(int i=0;i<%d;i++){float fi=float(i);\n"
+            "  float b0=hz+%.4f+fi*%.4f+(fbm(vec2(q.x*%.4f+fi*3.,t*.05+fi))-.5)*.5;\n"
+            "  float y=q.y-b0;if(y<-.06)continue;\n"
+            "  float rays=.4+.6*fbm(vec2(q.x*%.4f+fi*7.+fbm(vec2(q.x*2.,t*.1))*2.5,t*.25));\n"
+            "  float cu=exp(-max(y,0.)*%.4f)*smoothstep(-.06,.02,y)*rays;\n"
+            "  float fl=.8+.2*sin(t*2.+q.x*5.+fi)+uAudio.z*uReact.y*.3;\n"
+            "  vec3 cc=mix(vec3(%.3f,%.3f,%.3f),vec3(%.3f,%.3f,%.3f),smoothstep(.0,.55,y));\n"
+            "  col+=cc*cu*fl*%.4f;}\n",
+            rr(r, 0.4f, 1.0f), hz, lake ? "true" : "false", ri(r, 2, 4), rr(r, 0.35f, 0.7f), rr(r, 0.12f, 0.25f),
+            rr(r, 0.6f, 1.6f), rr(r, 12, 30), rr(r, 2.2f, 4.5f), c[0], c[1], c[2], c[3], c[4], c[5], rr(r, 0.5f, 0.9f));
+        if (lake)
+            sbf(b, " if(lake)col*=.45;\n");
+        else
+            sbf(b, " float m=hz+.08+%.4f*ridge(vec2(p.x*%.4f,3.));if(p.y<m)col=vec3(.004,.006,.012)+col*.02;\n"
+                   " else if(p.y<hz+.01)col*=.5;\n",
+                rr(r, 0.1f, 0.3f), rr(r, 0.8f, 2));
+        sbf(b, " return col;}\n");
+        break;
+    }
     case F_STARS:
     default: {
         sbf(b,
@@ -800,9 +984,13 @@ static void emit_grade(Sb *b, Rng *r, char *desc, size_t dn) {
 
 int gen_kind_count(void) { return K_COUNT; }
 const char *gen_kind_name(int k) { return k < F_COUNT ? family_names[k] : sim_names[k - F_COUNT]; }
-int gen_kind_cat(int k) { return k >= F_COUNT ? GEN_CAT_SIM : (iswall(k) ? GEN_CAT_WALL : GEN_CAT_ABSTRACT); }
-int gen_is_sim(int k) { return k >= F_COUNT; }
-int gen_sim_index(int k) { return k - F_COUNT; }
+int gen_kind_shader_space(int k) { return isspace_(k); }
+int gen_kind_cat(int k) {
+    if (isspace_(k) || k == K_COLLIDE) return GEN_CAT_SPACE;
+    return kind_is_sim(k) ? GEN_CAT_SIM : (iswall(k) ? GEN_CAT_WALL : GEN_CAT_ABSTRACT);
+}
+int gen_is_sim(int k) { return kind_is_sim(k); }
+int gen_sim_index(int k) { return k == K_COLLIDE ? 7 : k - F_COUNT; }
 int gen_seed_kind(uint64_t s) { return (int)((s >> 58) % K_COUNT); }
 uint64_t gen_seed(int kind, uint64_t bits) { return ((uint64_t)kind << 58) | (bits & ((1ULL << 58) - 1)); }
 
@@ -831,7 +1019,7 @@ static Rng stream(uint64_t gene, uint64_t salt) {
 
 char *gen_scene(uint64_t seed, SceneInfo *info) {
     int fam = gen_seed_kind(seed);
-    if (fam >= F_COUNT) return NULL;
+    if (kind_is_sim(fam)) return NULL;
     /* four independent genes, so two scenes can be crossed: shape, bending, colour, behaviour */
     Rng ra = stream(((uint64_t)fam << 10) | ((seed >> 48) & 0x3FF), 1);
     Rng rb = stream((seed >> 32) & 0xFFFF, 2);
@@ -844,12 +1032,12 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
     emit_family(&b, &ra, fam);
 
     char cdesc[64];
-    if (iswall(fam)) emit_grade(&b, &rc, cdesc, sizeof cdesc);
+    if (retcol(fam)) emit_grade(&b, &rc, cdesc, sizeof cdesc);
     else emit_color(&b, &rc, fam, 1.0f, cdesc, sizeof cdesc);
 
     /* how windows bend the picture: swirl, lens, ripple or a pinch */
     int wk = ri(&rd, 0, 3);
-    float amt = fam == F_PLANET ? 0.15f : is3d(fam) ? 0.5f : (iswall(fam) ? 0.6f : 1.0f);
+    float amt = fam == F_PLANET || fam == K_MIRA || fam == K_SUN ? 0.15f : is3d(fam) ? 0.5f : (retcol(fam) ? 0.6f : 1.0f);
     const char *wnames[] = {"swirl", "lens", "ripple", "pinch"};
     sbf(&b,
         "vec2 winWarp(vec2 p){\n"
@@ -880,6 +1068,7 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
     if (fam == F_KALEI) nops = ri(&rb, 1, 3);
     else if (fam == F_MELT) nops = rf(&rb) < 0.4f ? 1 : 0;
     else if (fam == F_PLANET || fam == F_SPILL) nops = 0;
+    else if (isspace_(fam)) nops = rf(&rb) < 0.15f ? 1 : 0;
     else if (iswall(fam)) nops = rf(&rb) < 0.2f ? 1 : 0;
     int ops[3];
     for (int i = 0; i < nops; i++) {
@@ -896,14 +1085,14 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
             if (isfine(fam) && (o == O_TILE || o == O_LOGPOLAR)) continue;
             if (fam == F_KALEI && !(o == O_KALEIDO || o == O_MOBIUS || o == O_LOGPOLAR || o == O_INVERT ||
                                     o == O_FOLD || o == O_TILE || o == O_TWIST)) continue;
-            if (iswall(fam) && fam != F_KALEI &&
+            if (retcol(fam) && fam != F_KALEI &&
                 !(o == O_SWIRL || o == O_FBMWARP || o == O_FISHEYE || o == O_TWIST || o == O_KALEIDO)) continue;
             break;
         }
         ops[i] = o;
     }
 
-    float zoom = is3d(fam) ? rr(&rb, 0.8f, 1.2f) : (iswall(fam) && fam != F_KALEI ? 1.0f : rr(&rb, 0.7f, 1.5f));
+    float zoom = is3d(fam) ? rr(&rb, 0.8f, 1.2f) : (retcol(fam) && fam != F_KALEI ? 1.0f : rr(&rb, 0.7f, 1.5f));
     sbf(&b,
         "void main(){\n"
         " ASP=uRes.x/uRes.y;\n"
@@ -920,7 +1109,7 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
     }
     sbf(&b, " vec3 f=base(p);vec3 col=colorize(f);\n");
     /* sometimes an abstract scene lets the (equally bent) wallpaper through its dark parts */
-    int wb = !iswall(fam) && rf(&rc) < 0.3f;
+    int wb = !retcol(fam) && rf(&rc) < 0.3f;
     if (wb)
         sbf(&b, " col=mix(wall(p)*%.3f,col,smoothstep(0.,%.3f,f.x));\n", rr(&rc, 0.5f, 0.9f), rr(&rc, 0.3f, 0.7f));
 
@@ -930,6 +1119,7 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
     if (fam == F_INK) { fbm = 2; fb = rr(&rd, 0.955f, 0.985f); }
     else if (fam == F_MELT) { fbm = 0; fb = rr(&rd, 0.92f, 0.975f); }
     else if (fam == F_SPILL) { fbm = 0; fb = rr(&rd, 0.5f, 0.8f); }
+    else if (isspace_(fam)) { fbm = 0; fb = rr(&rd, 0, 0.25f); }
     else if (iswall(fam)) { fbm = 0; fb = rf(&rd) < 0.6f ? 0 : rr(&rd, 0.05f, 0.3f); }
     else if (is3d(fam)) { fbm = rf(&rd) < 0.3f ? 1 : 0; fb = rr(&rd, 0.0f, 0.35f); }
     else if (isfine(fam)) { fbm = 0; fb = rr(&rd, 0, 0.45f); }
@@ -952,7 +1142,7 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
 
     if (info) {
         info->seed = seed;
-        snprintf(info->desc, sizeof info->desc, "%s | %s | %s%s | win:%s | fb%d %.2f", family_names[fam],
+        snprintf(info->desc, sizeof info->desc, "%s | %s | %s%s | win:%s | fb%d %.2f", gen_kind_name(fam),
                  nops ? odesc : "-", cdesc, wb ? "+wall" : "", wnames[wk], fbm, fb);
     }
     return b.s;
