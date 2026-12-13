@@ -1,0 +1,888 @@
+/*
+ * The scene generator: a seed picks a family (what the picture is made of),
+ * a chain of space operations (how the plane is bent before that), a colour
+ * mode and a feedback mode (how frames smear into each other), and bakes the
+ * numbers. Anything that should keep moving inside one scene reads one of the
+ * sixteen drifting parameters P(i) instead of a baked constant.
+ */
+#include "gen.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------- string builder ---------- */
+
+typedef struct { char *s; size_t n, cap; } Sb;
+
+static void sbf(Sb *b, const char *fmt, ...) {
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        int k = vsnprintf(b->s + b->n, b->cap - b->n, fmt, ap);
+        va_end(ap);
+        if (k >= 0 && b->n + (size_t)k < b->cap) { b->n += k; return; }
+        b->cap = b->cap ? b->cap * 2 : 8192;
+        while (k >= 0 && b->n + (size_t)k >= b->cap) b->cap *= 2;
+        b->s = realloc(b->s, b->cap);
+    }
+}
+
+/* ---------- rng ---------- */
+
+typedef struct { uint64_t s; } Rng;
+
+static uint64_t rnext(Rng *r) {
+    uint64_t z = (r->s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+static float rf(Rng *r) { return (float)(rnext(r) >> 40) / 16777216.0f; }
+static float rr(Rng *r, float a, float b) { return a + (b - a) * rf(r); }
+static int ri(Rng *r, int a, int b) { return a + (int)(rnext(r) % (uint64_t)(b - a + 1)); }
+static float rs(Rng *r) { return rf(r) < 0.5f ? -1.0f : 1.0f; }
+
+/* next drifting parameter slot */
+static int pk;
+static int P(void) { int k = pk; pk = (pk + 1) & 15; return k; }
+
+/* ---------- fixed shaders ---------- */
+
+const char *gen_vertex_src =
+    "#version 300 es\n"
+    "void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+    "gl_Position=vec4(p*2.-1.,0.,1.);}\n";
+
+#define NOISE_LIB \
+    "float h21(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}\n" \
+    "float vnoise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);" \
+    "return mix(mix(h21(i),h21(i+vec2(1,0)),u.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),u.x),u.y);}\n"
+
+const char *gen_composite_src =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "out vec4 o;\n"
+    "uniform sampler2D uA,uB;\n"
+    "uniform float uMix,uT;\n"
+    "uniform int uStyle;\n"
+    NOISE_LIB
+    "void main(){\n"
+    " vec2 res=vec2(textureSize(uA,0));vec2 uv=gl_FragCoord.xy/res;\n"
+    " vec3 a=texture(uA,uv).rgb;\n"
+    " if(uMix<=0.){o=vec4(a,1.);return;}\n"
+    " vec3 b=texture(uB,uv).rgb;\n"
+    " vec2 q=uv-.5;q.x*=res.x/res.y;\n"
+    " float n=vnoise(uv*vec2(4.,3.)+uT*.05)*.5+vnoise(uv*17.)*.12;\n"
+    " if(uStyle==0)n+=length(q)*.6;\n"
+    " else if(uStyle==1)n+=uv.x*.7;\n"
+    " else if(uStyle==2)n+=(.5+.5*sin(atan(q.y,q.x)*3.+length(q)*6.))*.5;\n"
+    " else n+=1.-length(q)*.8;\n"
+    " n=clamp(n/1.35,0.,1.);\n"
+    " float W=.12;float th=uMix*(1.+W)-W;\n"
+    " float e=smoothstep(th,th+W,n);\n"
+    " vec3 c=mix(b,a,e);\n"
+    " float s=exp(-pow((n-th-W*.5)/W*3.,2.));\n"
+    " c+=s*(a+b+.15)*.6;\n"
+    " o=vec4(c,1.);\n"
+    "}\n";
+
+const char *gen_blit_src =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "out vec4 o;\n"
+    "uniform sampler2D uTex;\n"
+    "uniform vec2 uRes;\n"
+    "uniform float uOpacity,uT;\n"
+    NOISE_LIB
+    "void main(){\n"
+    " vec2 uv=gl_FragCoord.xy/uRes;\n"
+    /* four bilinear taps: a clean box filter when the render is larger than the screen */
+    " vec2 d=.25/uRes;\n"
+    " vec3 c=(texture(uTex,uv+vec2(-d.x,-d.y)).rgb+texture(uTex,uv+vec2(d.x,-d.y)).rgb\n"
+    "        +texture(uTex,uv+vec2(-d.x,d.y)).rgb+texture(uTex,uv+d).rgb)*.25;\n"
+    " c=max(c,0.);\n"
+    /* soft shoulder instead of a hard clip so highlights roll off */
+    " c=mix(c,1.-exp(-c*1.4)*.97,smoothstep(.6,1.6,c));\n"
+    " vec2 q=(uv-.5)*vec2(1.,.85);\n"
+    " c*=1.-.45*smoothstep(.25,.85,length(q));\n"
+    " c+=(h21(gl_FragCoord.xy+fract(uT*13.)*317.)-.5)*(1.5/255.);\n"
+    " c=clamp(c,0.,1.);\n"
+    " o=vec4(c*uOpacity,uOpacity);\n"
+    "}\n";
+
+/* ---------- scene prelude ---------- */
+
+static const char *prelude =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "out vec4 o;\n"
+    "uniform vec2 uRes;\n"
+    "uniform float uT,uEnergy;\n"
+    "uniform vec4 uP[4];\n"
+    "uniform vec4 uWin[12];\n"
+    "uniform vec4 uWinI[12];\n"
+    "uniform int uNWin;\n"
+    "uniform vec3 uPal[4];\n"
+    "uniform sampler2D uPrev;\n"
+    "uniform sampler2D uWall;\n"
+    "#define P(i) uP[(i)>>2][(i)&3]\n"
+    "const float PI=3.14159265,TAU=6.2831853;\n"
+    "float ASP;\n"
+    "mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,s,-s,c);}\n"
+    "float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}\n"
+    NOISE_LIB
+    "vec2 h22(vec2 p){vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yzx+33.33);return fract((p3.xx+p3.yz)*p3.zy);}\n"
+    "float fbm(vec2 p){float v=0.,a=.5;mat2 m=mat2(1.6,1.2,-1.2,1.6);for(int i=0;i<5;i++){v+=a*vnoise(p);p=m*p;a*=.5;}return v;}\n"
+    "vec2 curl(vec2 p){float e=.1;return vec2(vnoise(p+vec2(0,e))-vnoise(p-vec2(0,e)),vnoise(p-vec2(e,0))-vnoise(p+vec2(e,0)))/(2.*e);}\n"
+    "vec2 cmul(vec2 a,vec2 b){return vec2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}\n"
+    "vec2 cdiv(vec2 a,vec2 b){return cmul(a,vec2(b.x,-b.y))/max(dot(b,b),1e-4);}\n"
+    "vec3 hsv(vec3 c){vec3 p=abs(fract(c.xxx+vec3(1.,2./3.,1./3.))*6.-3.);return c.z*mix(vec3(1.),clamp(p-1.,0.,1.),c.y);}\n"
+    "vec3 ramp(float t){t=clamp(t,0.,1.)*3.;"
+    "if(t<1.)return mix(uPal[0],uPal[1],t);if(t<2.)return mix(uPal[1],uPal[2],t-1.);return mix(uPal[2],uPal[3],t-2.);}\n"
+    "vec2 wc(int i){vec4 w=uWin[i];return vec2(((w.x+w.z*.5)*2.-1.)*ASP,1.-(w.y+w.w*.5)*2.);}\n"
+    "vec2 ws(int i){return vec2(uWin[i].z*ASP,uWin[i].w);}\n"
+    /* the wallpaper, addressed in the same centred space as p; mirrored repeat outside */
+    "vec2 wuv(vec2 p){return vec2(p.x/ASP*.5+.5,.5-p.y*.5);}\n"
+    "vec3 wall(vec2 p){return texture(uWall,wuv(p)).rgb;}\n"
+    "vec3 wallb(vec2 p,float l){return textureLod(uWall,wuv(p),l).rgb;}\n"
+    "float luma(vec3 c){return dot(c,vec3(.299,.587,.114));}\n"
+    "float ridge(vec2 p){float v=0.,a=.5;mat2 m=mat2(1.6,1.2,-1.2,1.6);"
+    "for(int i=0;i<5;i++){v+=a*(1.-abs(vnoise(p)*2.-1.));p=m*p;a*=.5;}return v;}\n";
+
+/* ---------- families ---------- */
+
+enum {
+    F_WARP, F_VORONOI, F_JULIA, F_KIFS, F_WAVES, F_GYROID, F_REPEAT,
+    F_ROSE, F_TRUCHET, F_EXPR, F_RIBBONS, F_TUNNEL, F_BLOBS, F_INK,
+    F_CORAL, F_STARS,
+    /* families that work on the wallpaper itself; they return a colour, not a field */
+    F_GLASS, F_ICE, F_HOLE, F_MELT, F_KALEI, F_MOSAIC, F_SHATTER, F_CHROMA, F_PLANET,
+    F_COUNT
+};
+#define F_ABSTRACT F_GLASS
+static const char *family_names[F_COUNT] = {
+    "warp", "voronoi", "julia", "kifs", "waves", "gyroid", "repeat",
+    "rose", "truchet", "expr", "ribbons", "tunnel", "blobs", "ink",
+    "coral", "stars",
+    "glass", "ice", "blackhole", "melt", "kaleido-wall", "mosaic", "shatter", "chroma", "planet"
+};
+
+static int iswall(int f) { return f >= F_GLASS; }
+static int is3d(int f) { return f == F_GYROID || f == F_REPEAT || f == F_PLANET; }
+/* busy, high-frequency pictures: tiling or long trails turn them to mush */
+static int isfine(int f) {
+    return f == F_VORONOI || f == F_TRUCHET || f == F_CORAL || f == F_WAVES || f == F_STARS || f == F_WARP;
+}
+
+/* Karl Sims style random expression over x, y, r, a, t. Always bounded. */
+static void expr(Sb *b, Rng *r, int depth) {
+    if (depth <= 0 || (depth < 3 && rf(r) < 0.3f)) {
+        switch (ri(r, 0, 6)) {
+        case 0: sbf(b, "x"); break;
+        case 1: sbf(b, "y"); break;
+        case 2: sbf(b, "rr"); break;
+        case 3: sbf(b, "aa"); break;
+        case 4: sbf(b, "sin(t*%.3f+%.3f)", rr(r, 0.2f, 1.2f), rr(r, 0, 6.28f)); break;
+        case 5: sbf(b, "(x*%.3f+y*%.3f)", rr(r, -2, 2), rr(r, -2, 2)); break;
+        default: sbf(b, "(%.3f)", rr(r, -1, 1)); break;
+        }
+        return;
+    }
+    int d = depth - 1;
+    switch (ri(r, 0, 11)) {
+    case 0: sbf(b, "sin("); expr(b, r, d); sbf(b, "*%.3f+t*%.3f)", rr(r, 1.5f, 6), rr(r, -0.6f, 0.6f)); break;
+    case 1: sbf(b, "cos("); expr(b, r, d); sbf(b, "*%.3f)", rr(r, 1.5f, 6)); break;
+    case 2: sbf(b, "("); expr(b, r, d); sbf(b, "*"); expr(b, r, d); sbf(b, ")"); break;
+    case 3: sbf(b, "(("); expr(b, r, d); sbf(b, "+"); expr(b, r, d); sbf(b, ")*.5)"); break;
+    case 4: sbf(b, "abs("); expr(b, r, d); sbf(b, ")"); break;
+    case 5: sbf(b, "mix("); expr(b, r, d); sbf(b, ","); expr(b, r, d); sbf(b, ",.5+.5*sin(t*%.3f))", rr(r, 0.1f, 0.5f)); break;
+    case 6: sbf(b, "max("); expr(b, r, d); sbf(b, ","); expr(b, r, d); sbf(b, ")"); break;
+    case 7: sbf(b, "min("); expr(b, r, d); sbf(b, ","); expr(b, r, d); sbf(b, ")"); break;
+    case 8: sbf(b, "(atan("); expr(b, r, d); sbf(b, ","); expr(b, r, d); sbf(b, "+1.5)/PI)"); break;
+    case 9: sbf(b, "sqrt(abs("); expr(b, r, d); sbf(b, "))"); break;
+    case 10: sbf(b, "sin(length(vec2("); expr(b, r, d); sbf(b, ","); expr(b, r, d); sbf(b, "))*%.3f-t)", rr(r, 2, 8)); break;
+    default: sbf(b, "tanh("); expr(b, r, d); sbf(b, "*%.3f)", rr(r, 1, 3)); break;
+    }
+}
+
+static void emit_family(Sb *b, Rng *r, int fam) {
+    switch (fam) {
+    case F_WARP: {
+        int k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;p*=%.4f;\n"
+            " vec2 q=vec2(fbm(p+vec2(0.,t*.3)),fbm(p+vec2(5.2,1.3)-t*.2));\n"
+            " vec2 r=vec2(fbm(p+%.4f*q+vec2(1.7,9.2)+t*.15),fbm(p+%.4f*q+vec2(8.3,2.8)-t*.12));\n"
+            " float v=fbm(p+mix(%.4f,%.4f,P(%d))*r);\n"
+            " return vec3(smoothstep(.15,.85,v),length(q)*.8,smoothstep(.55,.9,v)*r.x);}\n",
+            rr(r, 0.08f, 0.2f), rr(r, 1.0f, 2.8f), rr(r, 2, 5), rr(r, 2, 5),
+            rr(r, 1, 3), rr(r, 3.5f, 7), k);
+        break;
+    }
+    case F_VORONOI: {
+        const char *metric[] = {"length(r)", "(abs(r.x)+abs(r.y))*.75", "max(abs(r.x),abs(r.y))",
+                                "max(abs(r.x)*.866+r.y*.5,-r.y)*1.1"};
+        int m = ri(r, 0, 3), style = ri(r, 0, 1), k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;p*=%.4f;\n"
+            " vec2 n=floor(p),f=fract(p);float d1=8.,d2=8.;vec2 id=vec2(0.);\n"
+            " for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 g=vec2(i,j);vec2 o=h22(n+g);"
+            "o=.5+.5*sin(t+TAU*o);vec2 r=g+o-f;float d=%s;"
+            "if(d<d1){d2=d1;d1=d;id=n+g;}else if(d<d2)d2=d;}\n"
+            " float e=d2-d1;float ek=mix(%.4f,%.4f,P(%d));\n",
+            rr(r, 0.3f, 0.9f), rr(r, 2.0f, 5), metric[m], rr(r, 4, 10), rr(r, 14, 40), k);
+        if (style == 0)
+            sbf(b, " return vec3((1.-d1*.8)*smoothstep(0.,.06,e),h21(id),exp(-e*ek*2.));}\n");
+        else
+            sbf(b, " return vec3(exp(-e*ek),h21(id)*.6+d1*.4,exp(-e*ek*.25)*.6);}\n");
+        break;
+    }
+    case F_JULIA: {
+        int iters = ri(r, 48, 110), k = P(), cube = rf(r) < 0.25f, ship = rf(r) < 0.15f;
+        int trap = ri(r, 0, 2);
+        const char *traps[] = {"length(z-vec2(%.3f,%.3f))", "abs(z.y+(%.3f))+abs(z.x)*(%.3f+.5)*.3",
+                               "abs(length(z)-(%.3f+.6))+(%.3f)*0."};
+        float cr = cube ? rr(r, 0.5f, 0.62f) : rr(r, 0.70f, 0.79f);
+        sbf(b,
+            "vec3 base(vec2 p){float a=uT*%.4f+P(%d)*TAU;\n"
+            " vec2 c=%.4f*vec2(cos(a),sin(a))+vec2(%.4f,%.4f);\n"
+            " vec2 z=p*%.4f;float n=0.,tr=1e9;\n"
+            " for(int i=0;i<%d;i++){%s%s;tr=min(tr,",
+            rr(r, 0.02f, 0.06f), k, cr, rr(r, -0.04f, 0.04f), rr(r, -0.04f, 0.04f),
+            rr(r, 1.1f, 1.8f), iters,
+            ship ? "z=abs(z);" : "",
+            cube ? "z=cmul(cmul(z,z),z)+c" : "z=vec2(z.x*z.x-z.y*z.y,2.*z.x*z.y)+c");
+        sbf(b, traps[trap], rr(r, -0.5f, 0.5f), rr(r, -0.5f, 0.5f));
+        sbf(b,
+            ");if(dot(z,z)>256.)break;n+=1.;}\n"
+            " float sn=n-log2(log2(max(dot(z,z),1.0001)))+4.;\n"
+            " float v=n>=%d.?0.:sn/%d.;\n"
+            " return vec3(sqrt(clamp(v*1.4,0.,1.)),fract(sn*.04),exp(-tr*%.4f));}\n",
+            iters, iters, rr(r, 4, 14));
+        break;
+    }
+    case F_KIFS: {
+        int n = ri(r, 4, 9), k = P(), shape = ri(r, 0, 2);
+        const char *shapes[] = {"abs(p.y)", "abs(length(p)-.5)", "abs(max(abs(p.x),abs(p.y))-.4)"};
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float d=1e9,li=0.,s=1.,sc=%.4f;\n"
+            " for(int i=0;i<%d;i++){p=abs(p)-vec2(%.4f,%.4f)*mix(.8,1.25,P(%d));"
+            "p*=rot(%.4f+sin(t+float(i)*.7)*%.4f);p*=sc;s*=sc;\n"
+            "  float l=%s/s;if(l<d){d=l;li=float(i);}}\n"
+            " return vec3(exp(-d*%.4f),li/%d.,exp(-d*%.4f)*.55);}\n",
+            rr(r, 0.1f, 0.35f), rr(r, 1.15f, 1.6f), n, rr(r, 0.2f, 0.7f), rr(r, 0.1f, 0.6f), k,
+            rr(r, 0, 6.28f), rr(r, 0.05f, 0.4f), shapes[shape],
+            rr(r, 60, 220), n, rr(r, 8, 25));
+        break;
+    }
+    case F_WAVES: {
+        int ns = ri(r, 3, 7), k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float s=0.;float t=uT*%.4f;float fr=mix(%.4f,%.4f,P(%d));\n"
+            " for(int i=0;i<%d;i++){float fi=float(i);vec2 c=vec2(sin(t*.3*(1.+fi*.13)+fi*2.1)*ASP,cos(t*.23*(1.+fi*.11)+fi*1.3))*%.4f;\n"
+            "  float r=length(p-c);s+=sin(r*fr-t*3.+fi)/(1.+r*%.4f);}\n"
+            " for(int i=0;i<12;i++){if(i>=uNWin)break;float r=length(p-wc(i));"
+            "s+=uWinI[i].x*(1.+uWinI[i].w*2.)*sin(r*fr*(.7+uWinI[i].z*.6)-t*4.)/(1.+r*%.4f);}\n"
+            " s/=sqrt(float(%d+uNWin));\n"
+            " return vec3(.5+.5*s,.5+.5*sin(s*3.+t),pow(abs(s),4.));}\n",
+            rr(r, 0.3f, 0.8f), rr(r, 10, 20), rr(r, 25, 50), k, ns, rr(r, 0.5f, 0.9f),
+            rr(r, 0.5f, 3), rr(r, 0.5f, 3), ns);
+        break;
+    }
+    case F_GYROID: {
+        int k = P();
+        sbf(b,
+            "float map(vec3 q){q.xy*=rot(q.z*%.4f);float gs=mix(%.4f,%.4f,P(%d));"
+            "float g=abs(dot(sin(q*gs),cos(q.zxy*gs)))/gs-%.4f;"
+            "return max(g*.7,%.4f-length(q.xy));}\n"
+            "vec3 base(vec2 p){float t=uT*%.4f;\n"
+            " vec3 ro=vec3(0.,0.,t);vec3 rd=normalize(vec3(p*rot(t*.07),%.4f));\n"
+            " float d=0.,gl=0.;\n"
+            " for(int i=0;i<80;i++){float h=map(ro+rd*d);gl+=exp(-h*30.)*.015;if(h<.002||d>%.1f)break;d+=h;}\n"
+            " vec3 q=ro+rd*d;vec2 e=vec2(.004,0.);\n"
+            " vec3 n=normalize(vec3(map(q+e.xyy)-map(q-e.xyy),map(q+e.yxy)-map(q-e.yxy),map(q+e.yyx)-map(q-e.yyx)));\n"
+            " float dif=clamp(dot(n,normalize(vec3(.4,.8,-.5))),0.,1.);float fre=pow(clamp(1.+dot(rd,n),0.,1.),3.);\n"
+            " float fog=exp(-d*%.4f);float sh=(dif*.65+.25+fre*.7)*fog;if(d>%.1f)sh=0.;\n"
+            " return vec3(clamp(sh,0.,1.),fract(q.z*.04+dot(n,vec3(.1))),clamp(gl,0.,1.));}\n",
+            rr(r, 0, 0.15f) * rs(r), rr(r, 1.5f, 2.2f), rr(r, 2.6f, 4), k, rr(r, 0.03f, 0.12f),
+            rr(r, 0.5f, 1.2f), rr(r, 0.4f, 1.2f), rr(r, 0.8f, 1.6f), 30.0f, rr(r, 0.08f, 0.16f), 30.0f);
+        break;
+    }
+    case F_REPEAT: {
+        const char *shapes[] = {"length(q)-%.3f", "length(max(abs(q)-vec3(%.3f),0.))-.03",
+                                "length(vec2(length(q.xz)-%.3f,q.y))-.07",
+                                "(abs(q.x)+abs(q.y)+abs(q.z)-%.3f)*.577"};
+        int s = ri(r, 0, 3), k = P();
+        float sp = rr(r, 1.6f, 2.6f);
+        sbf(b, "vec3 gid;\nfloat map(vec3 q){q.xy*=rot(q.z*%.4f+uT*%.4f);float sp=%.4f;"
+               "gid=floor(q/sp+.5);q-=sp*gid;q.xz*=rot(uT*%.4f+h21(gid.xy+gid.z*7.)*6.);"
+               "q.xy*=rot(P(%d)*TAU);return ",
+            rr(r, 0, 0.12f) * rs(r), rr(r, 0, 0.05f) * rs(r), sp, rr(r, 0.2f, 0.8f), k);
+        sbf(b, shapes[s], rr(r, 0.25f, 0.45f) * sp / 1.6f);
+        sbf(b,
+            ";}\n"
+            "vec3 base(vec2 p){float t=uT*%.4f;\n"
+            " vec3 ro=vec3(%.4f,%.4f,t);vec3 rd=normalize(vec3(p,%.4f));rd.xz*=rot(sin(t*.1)*.3);\n"
+            " float d=0.,gl=0.;\n"
+            " for(int i=0;i<72;i++){float h=map(ro+rd*d);gl+=exp(-h*25.)*.012;if(h<.002||d>28.)break;d+=h*.9;}\n"
+            " vec3 q=ro+rd*d;vec3 id=gid;vec2 e=vec2(.004,0.);\n"
+            " vec3 n=normalize(vec3(map(q+e.xyy)-map(q-e.xyy),map(q+e.yxy)-map(q-e.yxy),map(q+e.yyx)-map(q-e.yyx)));\n"
+            " float dif=clamp(dot(n,normalize(vec3(.5,.7,-.5))),0.,1.);float fre=pow(clamp(1.+dot(rd,n),0.,1.),4.);\n"
+            " float sh=(dif*.7+.2+fre*.8)*exp(-d*%.4f);if(d>28.)sh=0.;\n"
+            " return vec3(clamp(sh,0.,1.),h21(id.xy+id.z*3.1),clamp(gl,0.,1.));}\n",
+            rr(r, 0.6f, 1.4f), sp * 0.5f, sp * 0.5f, rr(r, 0.9f, 1.6f), rr(r, 0.07f, 0.14f));
+        break;
+    }
+    case F_ROSE: {
+        int k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float r=length(p),a=atan(p.y,p.x);float t=uT*%.4f;\n"
+            " float v=sin(a*%d.+sin(r*%.4f-t)*%.4f)*cos(r*%.4f-t*1.3+sin(a*%d.+t*.2));\n"
+            " float rings=sin(log(r+.001)*%.4f-t*2.);\n"
+            " float m=v*mix(.5,1.,P(%d))+rings*%.4f;\n"
+            " return vec3(.5+.5*m,fract(a/TAU+r*.2),pow(max(m,0.),6.));}\n",
+            rr(r, 0.2f, 0.6f), ri(r, 2, 9), rr(r, 3, 9), rr(r, 0.5f, 2.5f), rr(r, 4, 14),
+            ri(r, 1, 6), rr(r, 4, 12), k, rr(r, 0.2f, 0.6f));
+        break;
+    }
+    case F_TRUCHET: {
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;p*=%.4f;p+=vec2(t*.4,t*.13);\n"
+            " vec2 id=floor(p),g=fract(p)-.5;float fl=h21(id)>.5?1.:-1.;g.x*=fl;\n"
+            " vec2 a=g-sign(g.x+g.y+1e-4)*.5;float d=abs(length(a)-.5);\n"
+            " float ang=atan(a.y,a.x);float dir=mod(id.x+id.y,2.)*2.-1.;\n"
+            " float flow=.5+.5*sin(ang*%d.*fl*dir-t*%.4f);\n"
+            " return vec3(exp(-d*%.4f)*(.35+.65*flow),fract(h21(id+7.)*.5+t*.02),exp(-d*%.4f)*flow);}\n",
+            rr(r, 0.3f, 0.9f), rr(r, 2.5f, 6), ri(r, 2, 6) * 2, rr(r, 2, 6), rr(r, 12, 40), rr(r, 3, 8));
+        break;
+    }
+    case F_EXPR: {
+        int d = ri(r, 4, 7), k = P();
+        sbf(b, "vec3 base(vec2 p){float t=uT*%.4f;p*=%.4f*mix(.8,1.2,P(%d));"
+               "float x=p.x,y=p.y,rr=length(p),aa=atan(p.y,p.x)/PI;\n float e1=",
+            rr(r, 0.2f, 0.5f), rr(r, 1, 3), k);
+        expr(b, r, d);
+        sbf(b, ";\n float e2=");
+        expr(b, r, d - 1);
+        sbf(b, ";\n float v=.5+.5*sin(e1*%.4f);\n"
+               " return vec3(v,.5+.5*sin(e2*%.4f),pow(v,10.));}\n",
+            rr(r, 2, 7), rr(r, 2, 5));
+        break;
+    }
+    case F_RIBBONS: {
+        int n = ri(r, 4, 10), k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;p*=rot(%.4f);float acc=0.,hid=0.,gl=0.;\n"
+            " for(int i=0;i<%d;i++){float fi=float(i)/%d.;\n"
+            "  float y=(fi-.5)*%.4f+(fbm(vec2(p.x*%.4f+fi*7.,t*.3+fi*3.))-.5)*mix(%.4f,%.4f,P(%d));\n"
+            "  float d=abs(p.y-y);float g=exp(-d*%.4f)*(.55+.45*sin(p.x*%.4f+t*2.+fi*9.));\n"
+            "  acc+=g;hid+=g*fi;gl+=exp(-d*%.4f)*.12;}\n"
+            " return vec3(clamp(acc,0.,1.),hid/max(acc,1e-3),clamp(gl,0.,1.));}\n",
+            rr(r, 0.3f, 0.8f), rr(r, -0.6f, 0.6f), n, n, rr(r, 0.6f, 1.6f), rr(r, 0.5f, 1.5f),
+            rr(r, 0.8f, 1.5f), rr(r, 2, 3.5f), k, rr(r, 25, 70), rr(r, 2, 6), rr(r, 3, 7));
+        break;
+    }
+    case F_TUNNEL: {
+        int pat = ri(r, 0, 3), k = P();
+        const char *pats[] = {
+            "step(.5,fract(tu.x))*step(.5,fract(tu.y))+step(fract(tu.x),.5)*step(fract(tu.y),.5)",
+            "smoothstep(.2,.8,.5+.5*sin(tu.x*TAU+sin(tu.y*TAU)*2.))",
+            "fbm(tu*vec2(2.,1.))",
+            "exp(-abs(fract(tu.y)-.5)*12.)+exp(-abs(fract(tu.x)-.5)*12.)"};
+        sbf(b,
+            "vec3 base(vec2 p){float r=length(p),a=atan(p.y,p.x);float t=uT*%.4f;\n"
+            " vec2 tu=vec2(a/TAU*%d.+t*%.4f+P(%d),%.4f/(r+.03)+t);\n"
+            " float pat=%s;\n"
+            " float fade=smoothstep(0.,.7,r);\n"
+            " return vec3(clamp(pat,0.,1.)*fade,fract(tu.y*.1),exp(-r*5.));}\n",
+            rr(r, 0.5f, 1.4f), ri(r, 2, 8), rr(r, -0.1f, 0.1f), k, rr(r, 0.3f, 0.9f), pats[pat]);
+        break;
+    }
+    case F_BLOBS: {
+        int n = ri(r, 4, 10), k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float f=0.;float t=uT*%.4f;\n"
+            " for(int i=0;i<%d;i++){float fi=float(i);vec2 c=vec2(sin(t*(.3+fi*.07)+fi*1.7)*ASP*.8,cos(t*(.27+fi*.05)+fi*2.9)*.8);"
+            "float R=.1+.08*h11(fi*3.1);f+=R*R/(dot(p-c,p-c)+1e-3);}\n"
+            " for(int i=0;i<12;i++){if(i>=uNWin)break;vec2 d=p-wc(i);vec2 s=ws(i)*.5;"
+            "float R=(s.x+s.y)*.3*uWinI[i].x*(1.+uWinI[i].w);f+=R*R/(dot(d,d)+1e-3);}\n"
+            " float th=mix(%.4f,%.4f,P(%d));float v=smoothstep(.85,1.15,f*th);\n"
+            " float lines=.5+.5*cos(f*%.4f);\n"
+            " return vec3(mix(lines*.3,1.,v),fract(f*.08),exp(-abs(f*th-1.)*5.));}\n",
+            rr(r, 0.2f, 0.6f), n, rr(r, 0.7f, 1.0f), rr(r, 1.1f, 1.6f), k, rr(r, 6, 18));
+        break;
+    }
+    case F_INK: {
+        int n = ri(r, 3, 8);
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float v=0.,hid=0.;\n"
+            " for(int i=0;i<%d;i++){float fi=float(i);vec2 c=vec2(sin(t*(.5+fi*.13)+fi*4.)*ASP*.75,cos(t*(.41+fi*.11)+fi*2.)*.75);"
+            "float d=length(p-c);float g=exp(-d*d*%.4f);v+=g;hid+=g*fi/%d.;}\n"
+            " for(int i=0;i<12;i++){if(i>=uNWin)break;float d=length(p-wc(i));"
+            "float g=exp(-d*d*%.4f)*uWinI[i].x*(.3+uWinI[i].w*1.5+uWinI[i].y*.4);v+=g;hid+=g*uWinI[i].z;}\n"
+            " return vec3(clamp(v,0.,1.),hid/max(v,1e-3),clamp(v*v,0.,1.));}\n",
+            rr(r, 0.4f, 1.0f), n, rr(r, 18, 60), n, rr(r, 14, 40));
+        break;
+    }
+    case F_CORAL: {
+        int k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float sc=%.4f;\n"
+            " float n=fbm(p*sc+vec2(t*.1,-t*.07));float n2=fbm(p*sc*2.3-t*.05+3.);\n"
+            " float s=sin(n*mix(%.4f,%.4f,P(%d))+n2*3.+t);\n"
+            " float v=smoothstep(-%.4f,%.4f,s);\n"
+            " return vec3(v,n,pow(1.-abs(s),6.));}\n",
+            rr(r, 0.2f, 0.5f), rr(r, 0.8f, 2.0f), rr(r, 10, 20), rr(r, 22, 38), k,
+            0.15f, rr(r, 0.05f, 0.35f));
+        break;
+    }
+    case F_GLASS: {
+        /* the wallpaper under a sheet of moving water; windows drop rings into it */
+        int k = P();
+        int src = ri(r, 0, 2);
+        const char *field[] = {
+            "fbm(p*%.4f+vec2(t*.2,-t*.15))",
+            "(sin(p.x*%.4f+t+sin(p.y*3.+t*.7))*.5+.5)*.6+fbm(p*2.+t*.1)*.4",
+            "abs(sin(fbm(p*%.4f+t*.05)*12.-t))*.5"};
+        sbf(b, "float hgt(vec2 p){float t=uT*%.4f;float h=", rr(r, 0.3f, 0.8f));
+        sbf(b, field[src], rr(r, 1.2f, 3.5f));
+        sbf(b,
+            ";\n for(int i=0;i<12;i++){if(i>=uNWin)break;float d=length(p-wc(i));"
+            "h+=sin(d*%.4f-t*5.)*exp(-d*2.5)*uWinI[i].x*(.25+uWinI[i].w*1.2+uWinI[i].y*.3)*.12;}\n"
+            " return h*mix(.6,1.4,P(%d));}\n"
+            "vec3 base(vec2 p){vec2 e=vec2(.003,0.);float h=hgt(p);\n"
+            " vec2 g=vec2(hgt(p+e.xy)-h,hgt(p+e.yx)-h)/e.x;\n"
+            " float rf=%.4f;float ca=%.4f;\n"
+            " vec3 c=vec3(wall(p-g*rf*(1.-ca)).r,wall(p-g*rf).g,wall(p-g*rf*(1.+ca)).b);\n"
+            " vec3 n=normalize(vec3(-g*%.4f,1.));vec3 l=normalize(vec3(.35,.6,.75));\n"
+            " float sp=pow(max(dot(reflect(-l,n),vec3(0.,0.,1.)),0.),%.1f);\n"
+            " float caus=pow(clamp(1.-length(g)*%.4f,0.,1.),6.);\n"
+            " return c*(.82+.28*dot(n,l))+sp*%.4f+caus*c*%.4f;}\n",
+            rr(r, 18, 40), k, rr(r, 0.02f, 0.06f), rr(r, 0, 0.25f), rr(r, 0.3f, 0.8f),
+            rr(r, 30, 120), rr(r, 0.2f, 0.6f), rr(r, 0.3f, 0.9f), rr(r, 0, 0.35f));
+        break;
+    }
+    case F_ICE: {
+        /* frozen wallpaper: refracting facets, frost that grows and recedes, cracks, glints */
+        int k = P(), k2 = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;vec2 q=p*%.4f;\n"
+            " vec2 n=floor(q),f=fract(q);float d1=8.,d2=8.;vec2 id=vec2(0.),cc=vec2(0.);\n"
+            " for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 g=vec2(i,j);vec2 o=h22(n+g);"
+            "o=.5+.38*sin(t*.15+TAU*o);vec2 rr=g+o-f;float d=length(rr);"
+            "if(d<d1){d2=d1;d1=d;id=n+g;cc=rr;}else if(d<d2)d2=d;}\n"
+            " float edge=d2-d1;\n"
+            " vec2 tilt=(h22(id*1.7+3.)-.5);\n"
+            " vec2 off=tilt*%.4f-cc/%.4f*%.4f;\n"
+            " float grow=mix(%.4f,%.4f,P(%d))+.08*sin(t*.3);\n"
+            " float fern=ridge(p*%.4f+id*.37)*.65+fbm(p*%.4f)*.45;\n"
+            " float fm=smoothstep(grow-.08,grow+.08,fern);\n"
+            " vec3 clear=wall(p+off);\n"
+            " vec3 frost=wallb(p+off*.5,%.1f)*.75+vec3(.78,.88,1.)*.32;\n"
+            " vec3 c=mix(clear,frost,fm*%.4f);\n"
+            " c=c*vec3(.86,.94,1.06)+vec3(.015,.03,.06);\n"
+            " c+=vec3(.75,.9,1.)*exp(-edge*%.4f)*mix(.25,.7,P(%d));\n"
+            " vec3 nn=normalize(vec3(tilt*1.4,1.));float sp=pow(max(dot(nn,normalize(vec3(.5,.6,.8))),0.),40.);\n"
+            " c+=sp*.35;\n"
+            " vec2 gq=p*%.4f;vec2 gi=floor(gq);float gs=h21(gi);\n"
+            " float glint=step(.985,gs)*pow(.5+.5*sin(t*3.+gs*60.),12.)*exp(-length(fract(gq)-.5)*9.);\n"
+            " c+=glint*vec3(1.,1.,1.)*1.5;\n"
+            " return c;}\n",
+            rr(r, 0.3f, 0.7f), rr(r, 2.5f, 6), rr(r, 0.02f, 0.07f), rr(r, 2.5f, 6), rr(r, 0.04f, 0.12f),
+            rr(r, 0.35f, 0.55f), rr(r, 0.6f, 0.9f), k, rr(r, 3, 7), rr(r, 1.5f, 3.5f), rr(r, 2.5f, 4.5f),
+            rr(r, 0.6f, 1.0f), rr(r, 25, 60), k2, rr(r, 40, 90));
+        break;
+    }
+    case F_HOLE: {
+        /* gravitational lensing: drifting masses bend the wallpaper, focused windows weigh more */
+        int n = rf(r) < 0.65f ? 1 : 2, k = P();
+        float tilt = rr(r, -0.6f, 0.6f);
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;vec2 bend=vec2(0.);float sh=1.,ring=0.,disk=0.;\n"
+            " float M0=mix(%.4f,%.4f,P(%d));\n"
+            " for(int i=0;i<%d;i++){float fi=float(i);\n"
+            "  vec2 c=%d==1?vec2(sin(t*.13)*.35*ASP,cos(t*.11)*.25):vec2(sin(t*(.17+fi*.05)+fi*2.4)*ASP*.55,cos(t*(.13+fi*.04)+fi*1.7)*.5);\n"
+            "  float M=M0*(1.-fi*.35);vec2 d=p-c;float r2=dot(d,d)+1e-4;float r=sqrt(r2);\n"
+            "  bend-=d*M/r2;float rs=sqrt(M)*.55;\n"
+            "  sh*=smoothstep(rs*.97,rs*1.03,r);\n"
+            "  ring+=exp(-abs(r-rs*1.5)*%.1f)*1.2+exp(-(r-rs)*6.)*.25*step(rs,r);\n"
+            "  vec2 dd=rot(%.4f+fi)*d;dd.y*=%.4f;float dr=length(dd);\n"
+            "  float sw=atan(dd.y,dd.x)-t*1.5+log(dr+1e-3)*3.;\n"
+            "  float dk=smoothstep(rs*1.2,rs*1.7,dr)*smoothstep(rs*5.,rs*2.,dr)*(.5+.5*sin(sw*4.))*(.6+.4*fbm(vec2(sw*2.,dr*12.)));\n"
+            "  disk+=dk*step(rs*1.05,r);}\n"
+            " for(int i=0;i<12;i++){if(i>=uNWin)break;vec2 d=p-wc(i);float r2=dot(d,d)+1e-3;"
+            "bend-=d*.004*uWinI[i].x*(1.+uWinI[i].y*2.+uWinI[i].w*3.)/r2;}\n"
+            " vec3 c=wall(p+bend)*sh;\n"
+            " vec3 hot=mix(vec3(1.,.45,.15),vec3(1.,.9,.75),clamp(disk,0.,1.));\n"
+            " c=c*(1.-clamp(disk*%.4f,0.,.85))+hot*disk*%.4f*1.4+vec3(1.,.9,.8)*ring*%.4f*sh;\n"
+            " return c;}\n",
+            rr(r, 0.4f, 0.9f), rr(r, 0.05f, 0.08f), rr(r, 0.1f, 0.16f), k, n, n,
+            rr(r, 30, 60), tilt, rr(r, 3, 6), rr(r, 0.4f, 0.8f), rr(r, 0.6f, 1.0f), rr(r, 0.3f, 0.6f));
+        break;
+    }
+    case F_MELT:
+        /* the wallpaper itself, poured into the feedback loop: it flows and keeps regrowing */
+        sbf(b, "vec3 base(vec2 p){return wall(p+(vec2(fbm(p*%.4f+uT*.05),fbm(p*%.4f-uT*.04+4.))-.5)*%.4f);}\n",
+            rr(r, 1, 3), rr(r, 1, 3), rr(r, 0, 0.3f));
+        break;
+    case F_KALEI:
+        /* the wallpaper seen through the op chain (forced to be strong, see gen_scene) */
+        sbf(b, "vec3 base(vec2 p){vec3 c=wall(p);c+=pow(luma(c),4.)*%.4f;return c;}\n", rr(r, 0, 0.4f));
+        break;
+    case F_MOSAIC: {
+        int style = ri(r, 0, 2), k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float sc=mix(%.4f,%.4f,P(%d));float an=%.4f;vec2 q=p*sc*rot(an);\n"
+            " vec2 s=vec2(1.,1.732);vec2 a=mod(q,s)-s*.5,bq=mod(q-s*.5,s)-s*.5;\n"
+            " vec2 g=dot(a,a)<dot(bq,bq)?a:bq;vec2 id=q-g;\n"
+            " vec3 c=wall(id*rot(-an)/sc);float L=luma(c);\n"
+            " float hd=max(dot(abs(g),normalize(vec2(1.,1.732))),abs(g.x));\n",
+            rr(r, 0.4f, 1.0f), rr(r, 10, 20), rr(r, 22, 45), k, rr(r, 0, 1.0f));
+        if (style == 0) /* halftone dots sized by brightness, breathing */
+            sbf(b, " float R=.5*sqrt(L)*(.8+.25*sin(t+length(id)*.25))+.04;"
+                   "return c*smoothstep(R,R-.06,length(g))*1.25;}\n");
+        else if (style == 1) /* bevelled tiles that wave */
+            sbf(b, " float w=.5+.5*sin(t*1.5-length(id)*.35);"
+                   "float bev=smoothstep(.5,.38,hd);vec3 cc=c*(.75+.5*(g.y+.5)*w);"
+                   "return mix(c*.15,cc,bev)+pow(1.-abs(hd-.42)*12.,8.)*.0;}\n");
+        else /* glowing cells pulsing with their own brightness */
+            sbf(b, " float pul=.5+.5*sin(t*2.+h21(id)*6.28);"
+                   "return c*(smoothstep(.5,.3,hd)*(.6+.6*pul))+c*exp(-abs(hd-.45)*30.)*.8;}\n");
+        break;
+    }
+    case F_SHATTER: {
+        int k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float sc=%.4f;vec2 q=p*sc;\n"
+            " vec2 n=floor(q),f=fract(q);float d1=8.,d2=8.;vec2 id=vec2(0.),cpt=vec2(0.);\n"
+            " for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 g=vec2(i,j);vec2 o=h22(n+g);vec2 rr=g+o-f;float d=length(rr);"
+            "if(d<d1){d2=d1;d1=d;id=n+g;cpt=n+g+o;}else if(d<d2)d2=d;}\n"
+            " float e=d2-d1;float h=h21(id);\n"
+            " float amt=mix(%.4f,%.4f,P(%d))*(.5+.5*sin(t*.5+h*6.28));\n"
+            " vec2 ctr=cpt/sc;\n"
+            " vec2 src=ctr+rot((h-.5)*amt*1.2)*(p-ctr)*(1.+amt*.15)+(h22(id+5.)-.5)*amt*.12;\n"
+            " vec3 c=wall(src)*(.85+.3*h);\n"
+            " c*=smoothstep(0.,%.4f,e);\n"
+            " c+=vec3(1.)*exp(-e*%.4f)*.25*amt;\n"
+            " return c;}\n",
+            rr(r, 0.3f, 0.7f), rr(r, 2.5f, 6), rr(r, 0.1f, 0.4f), rr(r, 0.6f, 1.2f), k,
+            rr(r, 0.02f, 0.06f), rr(r, 30, 80));
+        break;
+    }
+    case F_CHROMA: {
+        int k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float a=mix(%.4f,%.4f,P(%d));float fr=%.4f;\n"
+            " vec2 o1=vec2(sin(p.y*fr+t)*a,cos(p.x*fr*.7-t*.8)*a*.5);\n"
+            " vec2 o2=vec2(sin(p.y*fr*1.3-t*1.1)*a,sin(p.x*fr*.9+t*.6)*a*.5);\n"
+            " vec3 c=vec3(wall(p+o1).r,wall(p).g,wall(p+o2).b);\n"
+            " float band=smoothstep(.97,1.,sin(p.y*%.4f+t*2.));\n"
+            " c+=band*.08;\n"
+            " return c*(1.+.15*sin(p.y*uRes.y*.5));}\n",
+            rr(r, 0.4f, 1.0f), rr(r, 0.005f, 0.02f), rr(r, 0.03f, 0.08f), k, rr(r, 3, 9), rr(r, 2, 6));
+        break;
+    }
+    case F_PLANET: {
+        /* the wallpaper wrapped round a turning planet, over its own blurred, darkened self */
+        int k = P();
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float R=mix(%.4f,%.4f,P(%d));vec2 c=vec2(%.4f,%.4f);\n"
+            " vec3 bg=wallb(p*.7,%.1f)*.25;\n"
+            " vec2 sq=p*14.;vec2 si=floor(sq);float st=step(.97,h21(si))*exp(-length(fract(sq)-.5)*14.)*(.6+.4*sin(t*4.+h21(si+2.)*40.));\n"
+            " bg+=st;\n"
+            " vec2 d=(p-c)/R;float r2=dot(d,d);\n"
+            " float atm=exp(-abs(sqrt(r2)-1.)*%.1f)*smoothstep(1.35,1.,sqrt(r2));\n"
+            " vec3 col=bg+vec3(.45,.65,1.)*atm*%.4f;\n"
+            " if(r2<1.){vec3 n=vec3(d,sqrt(1.-r2));\n"
+            "  n.xz*=rot(t*.25);n.yz*=rot(%.4f);\n"
+            "  vec2 uv=vec2(atan(n.x,n.z)/PI,asin(clamp(n.y,-1.,1.))/(PI*.5));\n"
+            "  vec3 sur=wall(vec2(uv.x*ASP,uv.y));\n"
+            "  vec3 nv=vec3(d,sqrt(1.-r2));float lit=clamp(dot(nv,normalize(vec3(-.5,.4,.6))),0.,1.);\n"
+            "  col=sur*(lit*1.1+.08)+vec3(.5,.7,1.)*pow(1.-nv.z,3.)*.6;}\n"
+            " return col;}\n",
+            rr(r, 0.4f, 0.9f), rr(r, 0.45f, 0.6f), rr(r, 0.65f, 0.85f), k, rr(r, -0.4f, 0.4f), rr(r, -0.1f, 0.1f),
+            rr(r, 4, 6), rr(r, 6, 14), rr(r, 0.5f, 1.0f), rr(r, -0.4f, 0.4f));
+        break;
+    }
+    case F_STARS:
+    default: {
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;float st=0.,hid=0.;p*=rot(t*%.4f);\n"
+            " for(int l=0;l<6;l++){float z=fract(float(l)/6.+t*.08);float sc=mix(26.,1.2,z);"
+            "vec2 q=p*sc+float(l)*13.7;vec2 id=floor(q),g=fract(q)-.5;vec2 o=h22(id)-.5;"
+            "float d=length(g-o*.7);float b=step(.55,h21(id+3.));"
+            "float fade=smoothstep(0.,.35,z)*smoothstep(1.,.85,z);"
+            "float s=b*fade*(exp(-d*d*400./(z+.15))*1.5+exp(-d*%.4f)*.25);st+=s;hid+=s*h21(id+9.);}\n"
+            " float neb=fbm(p*%.4f+t*.05);float neb2=fbm(p*%.4f-t*.03+5.);\n"
+            " float v=clamp(st+pow(neb*neb2*2.,%.4f)*%.4f,0.,1.);\n"
+            " return vec3(v,fract(neb2*1.3+hid*.4),clamp(st,0.,1.));}\n",
+            rr(r, 0.4f, 1.0f), rr(r, -0.03f, 0.03f), rr(r, 6, 14), rr(r, 1, 2.5f), rr(r, 2, 4),
+            rr(r, 1.5f, 3), rr(r, 0.4f, 1.0f));
+        break;
+    }
+    }
+}
+
+/* ---------- space operations ---------- */
+
+enum { O_ROT, O_KALEIDO, O_FOLD, O_INVERT, O_TWIST, O_TILE, O_SWIRL, O_FBMWARP,
+       O_FISHEYE, O_MOBIUS, O_LOGPOLAR, O_MIRROR, O_COUNT };
+static const char *op_names[O_COUNT] = {"rot", "kaleido", "fold", "invert", "twist", "tile",
+                                        "swirl", "fbmwarp", "fisheye", "mobius", "logpolar", "mirror"};
+
+static void emit_op(Sb *b, Rng *r, int op) {
+    switch (op) {
+    case O_ROT:
+        sbf(b, " p*=rot(uT*%.4f+%.4f);\n", rr(r, 0.02f, 0.12f) * rs(r), rr(r, 0, 6.28f));
+        break;
+    case O_KALEIDO:
+        sbf(b, " {float n=%d.;float a=atan(p.y,p.x)+uT*%.4f,r=length(p);a=mod(a+PI/n,TAU/n)-PI/n;a=abs(a);p=vec2(cos(a),sin(a))*r;}\n",
+            ri(r, 3, 12), rr(r, -0.05f, 0.05f));
+        break;
+    case O_FOLD: {
+        int k = P();
+        sbf(b, " for(int i=0;i<%d;i++){p=abs(p)-vec2(%.4f,%.4f)*mix(.5,1.5,P(%d));p*=rot(%.4f+uT*%.4f);}\n",
+            ri(r, 1, 3), rr(r, 0.1f, 0.5f), rr(r, 0.1f, 0.5f), k, rr(r, 0, 3.14f), rr(r, -0.04f, 0.04f));
+        break;
+    }
+    case O_INVERT:
+        sbf(b, " {vec2 c=vec2(sin(uT*%.4f),cos(uT*%.4f))*%.4f;vec2 d=p-c;p=c+d*%.4f/max(dot(d,d),.03);}\n",
+            rr(r, 0.05f, 0.2f), rr(r, 0.05f, 0.2f), rr(r, 0.1f, 0.6f), rr(r, 0.3f, 0.8f));
+        break;
+    case O_TWIST: {
+        int k = P();
+        sbf(b, " p*=rot(length(p)*mix(%.4f,%.4f,P(%d))*sin(uT*%.4f));\n",
+            rr(r, -2, 0), rr(r, 0.5f, 2.5f), k, rr(r, 0.05f, 0.2f));
+        break;
+    }
+    case O_TILE: {
+        float s = rr(r, 1.2f, 2.5f);
+        sbf(b, " {vec2 id=floor(p*%.4f+.5);p=(fract(p*%.4f+.5)-.5)*2.;p*=rot(floor(h21(id)*4.)*PI*.5);}\n", s, s);
+        break;
+    }
+    case O_SWIRL: {
+        int k = P();
+        sbf(b, " p+=mix(%.4f,%.4f,P(%d))*vec2(sin(p.y*%.4f+uT*%.4f),sin(p.x*%.4f-uT*%.4f));\n",
+            rr(r, 0.02f, 0.1f), rr(r, 0.12f, 0.3f), k, rr(r, 1.5f, 5), rr(r, 0.2f, 0.6f), rr(r, 1.5f, 5), rr(r, 0.2f, 0.6f));
+        break;
+    }
+    case O_FBMWARP: {
+        int k = P();
+        sbf(b, " p+=mix(%.4f,%.4f,P(%d))*(vec2(fbm(p*%.4f+uT*.05),fbm(p*%.4f+7.3-uT*.05))-.5);\n",
+            rr(r, 0.1f, 0.4f), rr(r, 0.5f, 1.2f), k, rr(r, 0.8f, 2.5f), rr(r, 0.8f, 2.5f));
+        break;
+    }
+    case O_FISHEYE:
+        sbf(b, " p*=1.+%.4f*dot(p,p);\n", rr(r, -0.15f, 0.4f));
+        break;
+    case O_MOBIUS:
+        sbf(b, " {vec2 bb=vec2(sin(uT*%.4f),cos(uT*%.4f))*%.4f;vec2 cc=vec2(%.4f,%.4f);"
+               "p=cdiv(p+bb,cmul(cc,p)+vec2(1.,0.));}\n",
+            rr(r, 0.03f, 0.12f), rr(r, 0.03f, 0.12f), rr(r, 0.1f, 0.5f), rr(r, -0.6f, 0.6f), rr(r, -0.6f, 0.6f));
+        break;
+    case O_LOGPOLAR:
+        sbf(b, " p=vec2(log(length(p)+1e-3)*%.4f-uT*%.4f,atan(p.y,p.x)/PI*%.4f);\n",
+            rr(r, 0.6f, 1.5f), rr(r, 0.05f, 0.25f) * rs(r), (float)ri(r, 1, 4));
+        break;
+    case O_MIRROR:
+    default:
+        sbf(b, " p.x=abs(p.x);\n");
+        break;
+    }
+}
+
+/* ---------- colour ---------- */
+
+static void emit_color(Sb *b, Rng *r, int fam, float theme, char *desc, size_t dn) {
+    /* 0 cosine, 1 theme, 2 iridescent, 3 hsv, 4 mono, 5 cosine-dark; theme modes are a spice */
+    static const int weights[6] = {5, 1, 3, 4, 1, 3};
+    int tot = 0, mode = 0;
+    for (int i = 0; i < 6; i++) tot += weights[i];
+    int pick = ri(r, 0, tot - 1);
+    while (pick >= weights[mode]) pick -= weights[mode++];
+    if (fam == F_STARS && mode == 4) mode = 3;
+    sbf(b, "vec3 colorize(vec3 f){float t=f.x*%.4f+f.y*%.4f+uT*%.4f;vec3 c;\n",
+        rr(r, 0.2f, 1.2f), rr(r, 0, 1.0f), rr(r, 0, 0.02f));
+    const char *names[] = {"cosine", "theme", "iridescent", "hsv", "mono", "cosine-dark"};
+    switch (mode) {
+    case 0:
+    case 5: {
+        static const float cs[][3] = {{1, 1, 1}, {1, 1, .5f}, {2, 1, 0}, {1, .7f, .4f}, {.8f, .8f, .5f}, {1, 1, 2}};
+        int ci = ri(r, 0, 5);
+        sbf(b, " c=vec3(%.3f,%.3f,%.3f)+vec3(%.3f,%.3f,%.3f)*cos(TAU*(vec3(%.3f,%.3f,%.3f)*t+vec3(%.3f,%.3f,%.3f)));\n",
+            rr(r, .4f, .6f), rr(r, .4f, .6f), rr(r, .4f, .6f), rr(r, .35f, .55f), rr(r, .35f, .55f), rr(r, .35f, .55f),
+            cs[ci][0], cs[ci][1], cs[ci][2], rf(r), rf(r), rf(r));
+        if (mode == 0) sbf(b, " c*=mix(1.,smoothstep(0.,1.,f.x)*1.4,%.3f);\n", is3d(fam) ? 1.0f : rr(r, 0.3f, 1));
+        else sbf(b, " c*=pow(f.x,%.3f)*1.5;\n", rr(r, 1.2f, 2.5f));
+        break;
+    }
+    case 1:
+        sbf(b, " c=ramp(f.x)*1.2;\n");
+        break;
+    case 2:
+        sbf(b, " c=.5+.5*cos(TAU*(t*vec3(1.,1.08,1.17)+vec3(0.,.1,.2)));c*=pow(f.x,%.3f)*1.4;\n", rr(r, 0.6f, 1.6f));
+        break;
+    case 3:
+        sbf(b, " c=hsv(vec3(f.y*%.3f+uT*.008+%.3f,%.3f,1.))*pow(f.x,%.3f)*1.25;\n",
+            rr(r, 0.2f, 0.8f), rf(r), rr(r, 0.45f, 0.85f), rr(r, 0.7f, 1.6f));
+        break;
+    case 4:
+    default:
+        sbf(b, " c=mix(uPal[0]*.4,uPal[2]*1.5,pow(f.x,%.3f))+vec3(1.)*pow(f.x,8.)*.4;\n", rr(r, 0.8f, 2));
+        break;
+    }
+    /* glow */
+    int gl = ri(r, 0, 2);
+    const char *glows[] = {"uPal[2]", "(.5+.5*cos(TAU*(t+.5+vec3(0.,.33,.67))))", "vec3(1.,.95,.9)"};
+    sbf(b, " c+=%s*f.z*%.3f;\n", glows[gl], is3d(fam) ? rr(r, 0.3f, 0.9f) : rr(r, 0.2f, 0.7f));
+    /* contour lines */
+    if (rf(r) < 0.25f && !is3d(fam) && fam != F_STARS)
+        sbf(b, " c*=.7+.3*smoothstep(0.,.2,abs(fract(f.x*%d.+uT*.03)-.5)*2.);\n", ri(r, 3, 12));
+    /* pull towards the wallpaper palette */
+    float tm = (mode == 1 || mode == 4) ? 0 : (rf(r) < 0.5f ? 0 : rr(r, 0.05f, 0.3f)) * theme;
+    sbf(b, " float l=dot(c,vec3(.299,.587,.114));c=mix(c,ramp(l)*1.25,%.3f);\n return c;}\n", tm);
+    snprintf(desc, dn, "%s", names[mode]);
+}
+
+/* grading for families that already return a colour: keep the wallpaper itself */
+static void emit_grade(Sb *b, Rng *r, char *desc, size_t dn) {
+    float tint = rf(r) < 0.65f ? 0 : rr(r, 0.15f, 0.45f);
+    sbf(b,
+        "vec3 colorize(vec3 c){c=mix(vec3(luma(c)),c,%.3f);c=(c-.5)*%.3f+.5;\n"
+        " vec3 tc=(vec3(.5)+vec3(.5)*cos(TAU*(luma(c)*%.3f+uT*.01+vec3(%.3f,%.3f,%.3f))))*(luma(c)*1.6+.05);\n"
+        " return max(mix(c,tc,%.3f),0.);}\n",
+        rr(r, 1.0f, 1.3f), rr(r, 1.0f, 1.15f), rr(r, 0.5f, 1.2f), rf(r), rf(r), rf(r), tint);
+    snprintf(desc, dn, tint > 0 ? "graded+tint" : "graded");
+}
+
+/* ---------- assembly ---------- */
+
+uint64_t gen_make_seed(uint64_t bits, float wallw) {
+    float u = (float)((bits >> 8) & 0xFFFFFF) / 16777216.0f;
+    return u < wallw ? (bits | GEN_WALL_BIT) : (bits & ~GEN_WALL_BIT);
+}
+
+char *gen_scene(uint64_t seed, SceneInfo *info) {
+    int wallscene = (seed & GEN_WALL_BIT) != 0;
+    Rng r = {seed * 0x2545F4914F6CDD1DULL + 0x1234567ULL};
+    for (int i = 0; i < 4; i++) rnext(&r);
+    pk = (int)(rnext(&r) & 15);
+    Sb b = {0};
+    sbf(&b, "%s", prelude);
+
+    rf(&r);
+    int fam = wallscene ? ri(&r, F_GLASS, F_COUNT - 1) : ri(&r, 0, F_ABSTRACT - 1);
+    emit_family(&b, &r, fam);
+
+    char cdesc[64];
+    if (iswall(fam)) emit_grade(&b, &r, cdesc, sizeof cdesc);
+    else emit_color(&b, &r, fam, 1.0f, cdesc, sizeof cdesc);
+
+    /* how windows bend the picture: swirl, lens, ripple or a pinch */
+    int wk = ri(&r, 0, 3);
+    float amt = fam == F_PLANET ? 0.15f : is3d(fam) ? 0.5f : (iswall(fam) ? 0.6f : 1.0f);
+    const char *wnames[] = {"swirl", "lens", "ripple", "pinch"};
+    sbf(&b,
+        "vec2 winWarp(vec2 p){\n"
+        " for(int i=0;i<12;i++){if(i>=uNWin)break;vec2 c=wc(i);vec2 s=ws(i);vec4 I=uWinI[i];\n"
+        "  vec2 d=p-c;float R=max(s.x,s.y)*.55+.1;\n"
+        "  float f=exp(-dot(d,d)/(R*R))*I.x*(.45+I.y*.6+I.w*1.6);\n");
+    if (wk == 0)
+        sbf(&b, "  p=c+rot(f*%.4f*(I.z>.5?1.:-1.))*d;}\n", rr(&r, 0.4f, 1.6f) * amt);
+    else if (wk == 1)
+        sbf(&b, "  p=c+d*(1.-f*%.4f);}\n", rr(&r, 0.2f, 0.5f) * amt);
+    else if (wk == 2)
+        sbf(&b, "  p+=d/(length(d)+1e-3)*sin(length(d)*%.4f-uT*%.4f)*f*%.4f;}\n",
+            rr(&r, 12, 30), rr(&r, 2, 4), rr(&r, 0.03f, 0.08f) * amt);
+    else
+        sbf(&b, "  p=c+d*(1.+f*%.4f);p=c+rot(f*%.4f)*(p-c);}\n", rr(&r, 0.3f, 0.7f) * amt, rr(&r, -0.4f, 0.4f) * amt);
+    sbf(&b, " return p;}\n");
+
+    /* ops */
+    int nops;
+    float u = rf(&r);
+    if (is3d(fam)) nops = u < 0.45f ? 0 : (u < 0.85f ? 1 : 2);
+    else nops = u < 0.2f ? 0 : (u < 0.6f ? 1 : (u < 0.9f ? 2 : 3));
+    if ((fam == F_JULIA || fam == F_KIFS || isfine(fam)) && nops > 2) nops = 2;
+    /* wallpaper families mostly speak for themselves; kaleido-wall is nothing but ops */
+    if (fam == F_KALEI) nops = ri(&r, 1, 3);
+    else if (fam == F_MELT) nops = rf(&r) < 0.4f ? 1 : 0;
+    else if (fam == F_PLANET) nops = 0;
+    else if (iswall(fam)) nops = rf(&r) < 0.2f ? 1 : 0;
+    int ops[3];
+    for (int i = 0; i < nops; i++) {
+        int o;
+        for (;;) {
+            o = ri(&r, 0, O_COUNT - 1);
+            int dup = 0;
+            for (int j = 0; j < i; j++) if (ops[j] == o) dup = 1;
+            if (dup) continue;
+            /* 3D views break under these; tile/logpolar remap the plane too hard */
+            if (is3d(fam) && (o == O_TILE || o == O_LOGPOLAR || o == O_INVERT || o == O_FOLD)) continue;
+            /* families that are already polar get little from a second polar remap */
+            if ((fam == F_TUNNEL || fam == F_ROSE) && (o == O_LOGPOLAR)) continue;
+            if (isfine(fam) && (o == O_TILE || o == O_LOGPOLAR)) continue;
+            if (fam == F_KALEI && !(o == O_KALEIDO || o == O_MOBIUS || o == O_LOGPOLAR || o == O_INVERT ||
+                                    o == O_FOLD || o == O_TILE || o == O_TWIST)) continue;
+            if (iswall(fam) && fam != F_KALEI &&
+                !(o == O_SWIRL || o == O_FBMWARP || o == O_FISHEYE || o == O_TWIST || o == O_KALEIDO)) continue;
+            break;
+        }
+        ops[i] = o;
+    }
+
+    float zoom = is3d(fam) ? rr(&r, 0.8f, 1.2f) : (iswall(fam) && fam != F_KALEI ? 1.0f : rr(&r, 0.7f, 1.5f));
+    sbf(&b,
+        "void main(){\n"
+        " ASP=uRes.x/uRes.y;\n"
+        " vec2 uv=gl_FragCoord.xy/uRes;\n"
+        " vec2 p=(gl_FragCoord.xy*2.-uRes)/uRes.y;\n"
+        " p*=%.4f*(1.-uEnergy*.04);\n"
+        " p=winWarp(p);\n",
+        zoom);
+    char odesc[96] = "";
+    for (int i = 0; i < nops; i++) {
+        emit_op(&b, &r, ops[i]);
+        strncat(odesc, op_names[ops[i]], sizeof odesc - strlen(odesc) - 2);
+        if (i + 1 < nops) strncat(odesc, "+", sizeof odesc - strlen(odesc) - 1);
+    }
+    sbf(&b, " vec3 f=base(p);vec3 col=colorize(f);\n");
+    /* sometimes an abstract scene lets the (equally bent) wallpaper through its dark parts */
+    int wb = !iswall(fam) && rf(&r) < 0.3f;
+    if (wb)
+        sbf(&b, " col=mix(wall(p)*%.3f,col,smoothstep(0.,%.3f,f.x));\n", rr(&r, 0.5f, 0.9f), rr(&r, 0.3f, 0.7f));
+
+    /* feedback */
+    int fbm = 0;
+    float fb;
+    if (fam == F_INK) { fbm = 2; fb = rr(&r, 0.955f, 0.985f); }
+    else if (fam == F_MELT) { fbm = 0; fb = rr(&r, 0.92f, 0.975f); }
+    else if (iswall(fam)) { fbm = 0; fb = rf(&r) < 0.6f ? 0 : rr(&r, 0.05f, 0.3f); }
+    else if (is3d(fam)) { fbm = rf(&r) < 0.3f ? 1 : 0; fb = rr(&r, 0.0f, 0.35f); }
+    else if (isfine(fam)) { fbm = 0; fb = rr(&r, 0, 0.45f); }
+    else {
+        float x = rf(&r);
+        if (x < 0.3f) { fbm = 0; fb = rr(&r, 0, 0.25f); }
+        else if (x < 0.75f) { fbm = 0; fb = rr(&r, 0.4f, 0.85f); }
+        else { fbm = 1; fb = rr(&r, 0.82f, 0.95f); }
+    }
+    float fzoom = fbm == 2 ? rr(&r, 0.985f, 0.998f) : rr(&r, 0.985f, 1.01f);
+    sbf(&b,
+        " vec2 q=uv-.5;q.x*=ASP;q=rot(%.5f)*q*%.5f;q+=%.5f*curl(q*%.4f+uT*.03);q.x/=ASP;q+=.5;\n"
+        " vec3 pr=texture(uPrev,q).rgb;\n",
+        rr(&r, -0.006f, 0.006f), fzoom, (fbm == 2 || fam == F_MELT) ? rr(&r, 0.002f, 0.006f) : rr(&r, 0, 0.003f), rr(&r, 1.5f, 5));
+    if (fbm == 0) sbf(&b, " col=mix(col,pr,%.4f);\n", fb);
+    else if (fbm == 1) sbf(&b, " col=max(col,pr*%.4f);\n", fb);
+    else sbf(&b, " col=pr*%.4f+col*%.4f;\n", fb, rr(&r, 0.12f, 0.3f));
+    sbf(&b, " col*=1.+uEnergy*.12;\n o=vec4(clamp(col,0.,4.),1.);\n}\n");
+
+    if (info) {
+        info->seed = seed;
+        snprintf(info->desc, sizeof info->desc, "%s | %s | %s%s | win:%s | fb%d %.2f", family_names[fam],
+                 nops ? odesc : "-", cdesc, wb ? "+wall" : "", wnames[wk], fbm, fb);
+    }
+    return b.s;
+}
