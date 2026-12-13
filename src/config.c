@@ -97,7 +97,7 @@ static const Opt opts[] = {
     S("weather", "longitude", weather_lon, "", "your longitude for online weather, e.g. \"13.40\""),
 
     B("guard", "enabled", guard, "true", "lag guard: mira watches its own GPU time and lowers quality instead of stuttering"),
-    F("guard", "budget_ms", guard_budget, "8", "GPU milliseconds per frame mira may use; above it the render scale drops, then the fps"),
+    F("guard", "budget_ms", guard_budget, "10", "GPU milliseconds per frame mira may use; above it the render scale drops, then the fps"),
     F("guard", "min_scale", guard_min_scale, "1.0", "the guard never renders below this scale"),
     B("guard", "yield", guard_yield, "true", "when something else loads the GPU (a game), mira slows down to leave it room"),
     F("guard", "yield_busy", guard_yield_busy, "70", "GPU load from other programs, in %, at which mira yields"),

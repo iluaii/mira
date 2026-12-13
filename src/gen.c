@@ -101,8 +101,10 @@ const char *gen_blit_src =
     NOISE_LIB
     "void main(){\n"
     " vec2 uv=gl_FragCoord.xy/uRes;\n"
-    /* four bilinear taps: a clean box filter when the render is larger than the screen */
-    " vec2 d=.25/uRes;\n"
+    /* four bilinear taps: a clean box filter when the render is larger than the screen;
+       they close in as the guard lowers the render, so at 1:1 every pixel is its own */
+    " float sc=float(textureSize(uTex,0).x)/uRes.x;\n"
+    " vec2 d=.25/uRes*clamp(sc-1.,0.,1.);\n"
     " vec3 c=(texture(uTex,uv+vec2(-d.x,-d.y)).rgb+texture(uTex,uv+vec2(d.x,-d.y)).rgb\n"
     "        +texture(uTex,uv+vec2(-d.x,d.y)).rgb+texture(uTex,uv+d).rgb)*.25;\n"
     " c=max(c,0.);\n"
@@ -675,14 +677,15 @@ static void emit_family(Sb *b, Rng *r, int fam) {
         sbf(b,
             "vec3 base(vec2 p){float t=uT*%.4f;p*=rot(t*.01);vec2 dr=vec2(t*.03,t*.012);\n"
             " vec3 bg=sky(p+dr*.3,uT)*.8;float tr=1.;vec3 acc=vec3(0.);\n"
-            " for(int i=0;i<5;i++){float z=float(i)*.2;vec2 q=p*(%.4f+z*.6)+dr*(1.+z)+vec2(z*7.,z*3.);\n"
-            "  q+=(vec2(fbm(q*.9+z*4.),fbm(q*.9+z*4.+11.))-.5)*%.4f;\n"
+            " vec2 wq=p*.9+dr;vec2 wp=(vec2(fbm(wq),fbm(wq+11.))-.5);float hu0=fbm(p*1.3+dr+21.);\n"
+            " for(int i=0;i<3;i++){float z=float(i)*.33;vec2 q=p*(%.4f+z*.6)+dr*(1.+z)+vec2(z*7.,z*3.);\n"
+            "  q+=(wp*rot(z*2.1)+(curl(q*1.3+z*5.)*.15))*%.4f;\n"
             "  float g=fbm(q*%.4f);float d=smoothstep(%.4f,%.4f,g);\n"
-            "  float hu=fbm(q*1.7+21.);\n"
+            "  float hu=hu0+(vnoise(q*2.+z*9.)-.5)*.35;\n"
             "  vec3 em=mix(vec3(%.3f,%.3f,%.3f),vec3(%.3f,%.3f,%.3f),smoothstep(.3,.7,hu));\n"
             "  em=mix(em,vec3(%.3f,%.3f,%.3f),smoothstep(.62,.9,g)*.6);\n"
-            "  float dust=smoothstep(.5,.75,fbm(q*2.6+40.+z));\n"
-            "  acc+=em*d*tr*(.6-z*.07)*(1.+uAudio.x*uReact.x*.3);\n"
+            "  vec2 dq=q*2.6+40.+z;float dust=smoothstep(.5,.75,vnoise(dq)*.57+vnoise(dq*2.)*.29+vnoise(dq*4.)*.14);\n"
+            "  acc+=em*d*tr*(.7-z*.1)*(1.+uAudio.x*uReact.x*.3);\n"
             "  tr*=1.-dust*%.4f;}\n"
             " return (bg*tr+acc)*%.4f;}\n",
             rr(r, 0.4f, 1.0f), rr(r, 0.7f, 1.3f), rr(r, 0.8f, 2.0f), rr(r, 1.2f, 2.2f), th, th + 0.35f,

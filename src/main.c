@@ -758,7 +758,9 @@ static int run_live(Config *cfg) {
                 for (int k = 0; k < 3; k++) e->ambcol[k] += (wl.cap.avg[k] - e->ambcol[k]) * (1 - expf(-dt * 3));
             engine_step(e, now, dt);
             guard_collect(&guard);
-            guard_begin(&guard);
+            /* a crossfade draws two scenes at once: it passes, so it is not what the guard should judge by */
+            if (!e->trans) guard_begin(&guard);
+            else guard.measuring = false;
             engine_frame(e, dt);
             guard_end(&guard);
             wl_request_frame(&wl);
