@@ -13,6 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <glob.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 
 #include "audio.h"
 #include "config.h"
@@ -323,8 +326,9 @@ static void engine_step(Engine *e, double now, float dt) {
     e->clock += dt;
     e->mouse[2] *= expf(-dt * 3);
 
-    if (e->live && !e->trans && now - f->last_event > c->idle && now - e->last_switch > c->duration)
-        start_transition(e, next_seed(e), now);
+    /* idle: scenes change every `duration`; in use: every `busy_duration` (0 = never) */
+    float dur = now - f->last_event > c->idle ? c->duration : c->busy_duration;
+    if (e->live && !e->trans && dur > 0 && now - e->last_switch > dur) start_transition(e, next_seed(e), now);
     if (e->trans) {
         e->mix += dt / fmaxf(c->transition, 0.1f);
         if (e->mix >= 1) finish_transition(e);
@@ -380,6 +384,142 @@ static void engine_seed(Engine *e, uint64_t seed) {
     for (int i = 0; i < 16; i++) e->P[i] = e->PT[i] = rndf();
     e->bright = e->speedmul = 1;
     for (int i = 0; i < 3; i++) e->ambcol[i] = 0.5f;
+}
+
+/* ---------- lag guard ----------
+ * GPU timer queries tell how long mira's own frames take. Over budget, the
+ * render scale steps down (then the fps); well under it for a while, they come
+ * back. Separately, when other programs keep the GPU busy (a game), mira drops
+ * to a few frames a second to leave it room. */
+
+typedef struct {
+    bool timer;
+    GLuint q[4];
+    bool pending[4];
+    int head;
+    bool measuring;
+    float gpu_ms;
+    float scale, fps;            /* in effect now */
+    int over;                    /* consecutive evaluations over budget */
+    double calm_since, next_eval, next_busy;
+    char busy_path[256];
+    float others;                /* other programs' GPU load, % (smoothed) */
+    bool yielding;
+} Guard;
+
+static void guard_init(Guard *G, const Config *c, double now) {
+    memset(G, 0, sizeof *G);
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    G->timer = ext && strstr(ext, "GL_EXT_disjoint_timer_query");
+    if (G->timer) glGenQueries(4, G->q);
+    G->scale = c->scale;
+    G->fps = c->fps;
+    G->calm_since = now;
+    G->next_eval = now + 4;
+    glob_t gb;
+    if (glob("/sys/class/drm/card*/device/gpu_busy_percent", 0, NULL, &gb) == 0) {
+        if (gb.gl_pathc) snprintf(G->busy_path, sizeof G->busy_path, "%s", gb.gl_pathv[0]);
+        globfree(&gb);
+    }
+}
+
+static void guard_begin(Guard *G) {
+    G->measuring = G->timer && !G->pending[G->head];
+    if (G->measuring) glBeginQuery(GL_TIME_ELAPSED_EXT, G->q[G->head]);
+}
+
+static void guard_end(Guard *G) {
+    if (!G->measuring) return;
+    glEndQuery(GL_TIME_ELAPSED_EXT);
+    G->pending[G->head] = true;
+    G->head = (G->head + 1) % 4;
+}
+
+static void guard_collect(Guard *G) {
+    for (int i = 0; i < 4; i++) {
+        if (!G->pending[i]) continue;
+        GLuint avail = 0;
+        glGetQueryObjectuiv(G->q[i], GL_QUERY_RESULT_AVAILABLE, &avail);
+        if (!avail) continue;
+        GLuint ns = 0;
+        glGetQueryObjectuiv(G->q[i], GL_QUERY_RESULT, &ns);
+        G->pending[i] = false;
+        GLint disjoint = 0;
+        glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+        if (!disjoint) G->gpu_ms += (ns / 1e6f - G->gpu_ms) * 0.08f;
+    }
+}
+
+/* returns true when the render scale changed */
+static bool guard_eval(Guard *G, const Config *c, double now, bool live_frames) {
+    float old_scale = G->scale;
+    if (!c->guard) {
+        G->scale = c->scale;
+        G->fps = c->fps;
+        G->yielding = false;
+        return G->scale != old_scale;
+    }
+    /* other programs' share of the GPU */
+    if (c->guard_yield && G->busy_path[0] && now >= G->next_busy) {
+        G->next_busy = now + 0.5;
+        FILE *f = fopen(G->busy_path, "r");
+        int busy = 0;
+        if (f) { if (fscanf(f, "%d", &busy) != 1) busy = 0; fclose(f); }
+        float own = live_frames ? G->gpu_ms * G->fps / 10.0f : 0;
+        float others = busy - own;
+        G->others += (others - G->others) * 0.15f;
+    }
+    if (now < G->next_eval) return false;
+    G->next_eval = now + 2;
+
+    bool was = G->yielding;
+    if (!c->guard_yield) G->yielding = false;
+    else if (!G->yielding && G->others > c->guard_yield_busy) G->yielding = true;
+    else if (G->yielding && G->others < c->guard_yield_busy - 20) G->yielding = false;
+    if (G->yielding != was)
+        fprintf(stderr, "mira: guard: %s (other programs use ~%.0f%% of the GPU)\n",
+                G->yielding ? "yielding the GPU" : "back to normal", G->others);
+
+    if (!G->timer) return false;
+    float budget = c->guard_budget;
+    if (G->gpu_ms > budget) {
+        G->calm_since = now;
+        if (++G->over >= 2) {
+            G->over = 0;
+            if (G->scale > c->guard_min_scale + 0.01f) {
+                float s = G->scale > 1.5f ? 1.5f : G->scale > 1.25f ? 1.25f : G->scale - 0.25f;
+                if (s < c->guard_min_scale) s = c->guard_min_scale;
+                G->gpu_ms *= (s * s) / (G->scale * G->scale);
+                G->scale = s;
+            } else if (G->fps > c->fps * 0.5f + 0.5f) {
+                G->fps = fmaxf(c->fps * 0.5f, G->fps - 5);
+            }
+            fprintf(stderr, "mira: guard: frames took %.1f ms (budget %.0f) -> scale %.2f, %.0f fps\n",
+                    G->gpu_ms, budget, G->scale, G->fps);
+        }
+    } else {
+        G->over = 0;
+        if (G->gpu_ms > budget * 0.45f) G->calm_since = now;
+        if (now - G->calm_since > 20) {
+            G->calm_since = now;
+            if (G->fps < c->fps) G->fps = fminf(c->fps, G->fps + 5);
+            else if (G->scale < c->scale) {
+                float s = fminf(c->scale, G->scale + 0.25f);
+                G->gpu_ms *= (s * s) / (G->scale * G->scale);
+                G->scale = s;
+            }
+            if (G->fps != c->fps || G->scale != old_scale)
+                fprintf(stderr, "mira: guard: room again -> scale %.2f, %.0f fps\n", G->scale, G->fps);
+        }
+    }
+    /* config may have lowered the ceiling */
+    if (G->scale > c->scale) G->scale = c->scale;
+    if (G->fps > c->fps) G->fps = c->fps;
+    return G->scale != old_scale;
+}
+
+static float guard_fps(const Guard *G, const Config *c) {
+    return G->yielding ? fminf(c->guard_yield_fps, G->fps) : G->fps;
 }
 
 /* ---------- live ---------- */
@@ -443,6 +583,8 @@ static int run_live(Config *cfg) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
+    Guard guard;
+    guard_init(&guard, &e->cfg, now);
     double last = now, next_frame = now, next_wall = now + 3, next_cfg = now + 2;
     int clicks_seen = 0;
     uint64_t shown = 0;
@@ -490,9 +632,10 @@ static int run_live(Config *cfg) {
                 fprintf(stderr, "mira: config reloaded\n");
             }
         }
+        if (guard_eval(&guard, &e->cfg, now, wl.frame_ready)) gfx_resize(&e->g, wl.w, wl.h, guard.scale);
         if (wl.resized) {
             wl.resized = false;
-            gfx_resize(&e->g, wl.w, wl.h, e->cfg.scale);
+            gfx_resize(&e->g, wl.w, wl.h, guard.scale);
             wall_sync(e, true);
         }
         if (now >= next_wall) {
@@ -530,11 +673,15 @@ static int run_live(Config *cfg) {
             if (e->g.amb_on)
                 for (int k = 0; k < 3; k++) e->ambcol[k] += (wl.cap.avg[k] - e->ambcol[k]) * (1 - expf(-dt * 3));
             engine_step(e, now, dt);
+            guard_collect(&guard);
+            guard_begin(&guard);
             engine_frame(e, dt);
+            guard_end(&guard);
             wl_request_frame(&wl);
             gfx_present(&e->g);
-            next_frame += 1.0 / e->cfg.fps;
-            if (next_frame < now) next_frame = now + 0.5 / e->cfg.fps;
+            float fps = guard_fps(&guard, &e->cfg);
+            next_frame += 1.0 / fps;
+            if (next_frame < now) next_frame = now + 0.5 / fps;
             int sl = e->trans ? 1 : 0;
             if (e->seed[sl] != shown) {
                 shown = e->seed[sl];

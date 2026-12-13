@@ -40,6 +40,13 @@ typedef struct {
     float taste_learn, taste_breed;
     /* [sim] */
     float physarum_agents, rd_steps, fluid_res;
+    /* [guard] */
+    bool guard;
+    float guard_budget, guard_min_scale;
+    bool guard_yield;
+    float guard_yield_busy, guard_yield_fps;
+    /* [scenes] cont. */
+    float busy_duration;
 } Config;
 
 void config_defaults(Config *c);

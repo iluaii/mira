@@ -44,8 +44,13 @@ What drives it, each link with its own weight in `[react]`:
   mira weights kinds accordingly and sometimes breeds two favourites (a seed
   is a genome: kind, shape, space bending, colour and behaviour genes).
 
-With nothing happening for `idle` seconds the scenes start to crossfade on
-their own.
+Scenes crossfade every `busy_duration` seconds while you use the computer and
+every `duration` once you have been idle for `idle` seconds.
+
+A lag guard (`[guard]`) times mira's own frames on the GPU: over `budget_ms`
+the render scale steps down (then the fps), and climbs back once there is room
+again. When other programs keep the GPU busy (a game), mira drops to
+`yield_fps` to leave it room.
 
 It is a `background` layer-shell surface: under every window, never focused,
 clicks fall through. When nothing of it is visible the compositor stops asking
@@ -85,5 +90,5 @@ mira check [N]                                      # compile scenes, run sims
 key. Sections: `[general]` (monitor, fps, render scale), `[scenes]` (timing,
 shares of abstract / wallpaper / simulation), `[families]` (a weight per
 kind, 0 removes it), `[react]` (what drives what), `[audio]`, `[ambient]`,
-`[wallpaper]`, `[time]`, `[taste]`, `[sim]`. Edits apply within two seconds;
+`[wallpaper]`, `[time]`, `[taste]`, `[sim]`, `[guard]`. Edits apply within two seconds;
 changing the monitor or the scale restarts mira on its own.

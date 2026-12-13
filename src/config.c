@@ -36,7 +36,8 @@ static const Opt opts[] = {
     F("general", "speed", speed, "1.0", "how fast everything moves"),
 
     F("scenes", "idle", idle, "60", "seconds without desktop events before scenes start rotating on their own"),
-    F("scenes", "duration", duration, "150", "seconds a scene lasts while rotating"),
+    F("scenes", "duration", duration, "150", "seconds a scene lasts once you are idle"),
+    F("scenes", "busy_duration", busy_duration, "300", "seconds a scene lasts while you use the computer; 0 = change only when idle"),
     F("scenes", "transition", transition, "12", "seconds a crossfade takes"),
     F("scenes", "abstract", w_abstract, "1.0", "weight of abstract shader scenes (fractals, tunnels, ribbons...)"),
     F("scenes", "wallpaper", w_wallpaper, "1.0", "weight of scenes built on the wallpaper (ice, glass, black hole...)"),
@@ -80,6 +81,13 @@ static const Opt opts[] = {
     F("sim", "physarum_agents", physarum_agents, "400000", "slime mould agents"),
     F("sim", "rd_steps", rd_steps, "8", "reaction-diffusion steps per frame (faster growth, more GPU)"),
     F("sim", "fluid_res", fluid_res, "256", "fluid grid width"),
+
+    B("guard", "enabled", guard, "true", "lag guard: mira watches its own GPU time and lowers quality instead of stuttering"),
+    F("guard", "budget_ms", guard_budget, "8", "GPU milliseconds per frame mira may use; above it the render scale drops, then the fps"),
+    F("guard", "min_scale", guard_min_scale, "1.0", "the guard never renders below this scale"),
+    B("guard", "yield", guard_yield, "true", "when something else loads the GPU (a game), mira slows down to leave it room"),
+    F("guard", "yield_busy", guard_yield_busy, "70", "GPU load from other programs, in %, at which mira yields"),
+    F("guard", "yield_fps", guard_yield_fps, "8", "frame rate while yielding"),
 };
 #define NOPTS (sizeof opts / sizeof opts[0])
 
@@ -177,6 +185,9 @@ long long config_load(Config *c) {
     clamp(&c->ambient_fps, 0.5f, 60);
     clamp(&c->physarum_agents, 1000, 4000000);
     clamp(&c->rd_steps, 1, 64);
+    clamp(&c->guard_budget, 1, 100);
+    clamp(&c->guard_min_scale, 0.25f, 4);
+    clamp(&c->guard_yield_fps, 1, 240);
     clamp(&c->fluid_res, 64, 1024);
     return config_mtime();
 }
