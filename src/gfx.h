@@ -52,6 +52,7 @@ typedef struct {
     float mouse[4];       /* x, y in p space, click pulse, presence */
     float react[4];       /* bass, treble, cursor, windows */
     float ambw, side;
+    bool ambpic;          /* the other monitor's picture may be shown, not just its colour */
     float bright, tint, spark, flash;
     float ambcol[3];
 } FrameIn;

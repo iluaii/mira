@@ -105,7 +105,7 @@ static void common_uniforms(GLuint p, Gfx *g, const FrameIn *in, int w, int h) {
     U2(p, "uRes", (float)w, (float)h);
     bindt(p, "uWall", 6, g->wall);
     bindt(p, "uAmb", 7, g->amb);
-    U1(p, "uAmbW", g->amb_on ? in->ambw : 0.0f);
+    U1(p, "uAmbW", g->amb_on && in->ambpic ? in->ambw : 0.0f);
 }
 
 /* window centre in GL uv */

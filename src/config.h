@@ -28,6 +28,7 @@ typedef struct {
     float audio_gain;
     /* [ambient] */
     bool ambient;
+    bool ambient_picture;
     float ambient_fps;
     /* [wallpaper] */
     char wallpaper_path[512];

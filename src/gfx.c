@@ -250,8 +250,8 @@ void gfx_draw_scene(Gfx *g, int slot, const FrameIn *in) {
     glUniform3fv(s->uPal, 4, &in->pal[0][0]);
     glUniform4fv(s->uAudio, 1, in->audio);
     glUniform1f(s->uBeat, in->beat);
-    glUniform1f(s->uAmbW, g->amb_on ? in->ambw : 0.0f);
-    glUniform1f(s->uAmbOn, g->amb_on ? 1.0f : 0.0f);
+    glUniform1f(s->uAmbW, g->amb_on && in->ambpic ? in->ambw : 0.0f);
+    glUniform1f(s->uAmbOn, g->amb_on && in->ambpic ? 1.0f : 0.0f);
     glUniform1f(s->uSide, in->side);
     glUniform4fv(s->uMouse, 1, in->mouse);
     glUniform4fv(s->uReact, 1, in->react);

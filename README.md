@@ -36,7 +36,8 @@ What drives it, each link with its own weight in `[react]`:
   swells the scene, beats kick and flash it, treble sparkles;
 - **ambient** — mira watches the other monitor (small and slow, through
   ext-image-copy-capture): its colour tints the picture like ambilight, and
-  while a film is playing the scenes bend the film instead of the wallpaper;
+  with `[ambient] picture = true` (off by default) a playing film is bent
+  instead of the wallpaper;
 - **cursor** (off by default) — the pointer swirls the scene, clicks splash;
 - **time** — dimmer and slower at night;
 - **taste** — `mira fav` is a like, skipping a scene within 30 s is a dislike;

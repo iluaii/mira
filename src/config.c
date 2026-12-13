@@ -54,7 +54,7 @@ static const Opt opts[] = {
     F("react", "beat", r_beat, "1.0", "detected beats fire bursts: splats, flashes, drops in the reaction"),
     F("react", "ambient_color", r_ambient_color, "0.25", "the colours of the mirrored monitor tint every scene (ambilight)"),
     F("react", "ambient_wallpaper", r_ambient_wallpaper, "1.0", "while the mirrored monitor moves (a film), wallpaper scenes use its picture instead"),
-    F("react", "cursor", r_cursor, "1.0", "the pointer on mira's monitor stirs the picture; a click is a burst (0 = clicks pass through)"),
+    F("react", "cursor", r_cursor, "0.0", "the pointer on mira's monitor stirs the picture; a click is a burst (0 = clicks pass through)"),
     F("react", "theme", r_theme, "1.0", "how far colours lean towards fwm's wallpaper palette"),
 
     B("audio", "enabled", audio, "true", "listen to what the computer plays"),
@@ -62,6 +62,7 @@ static const Opt opts[] = {
     F("audio", "gain", audio_gain, "1.0", "sensitivity"),
 
     B("ambient", "enabled", ambient, "true", "watch the mirrored monitor (needed for ambient_color / ambient_wallpaper)"),
+    B("ambient", "picture", ambient_picture, "false", "let the mirrored monitor's picture itself appear here (film bending, spill); false = only its colour"),
     F("ambient", "fps", ambient_fps, "8", "captures per second; lower is cheaper for fwm"),
 
     S("wallpaper", "path", wallpaper_path, "", "image to use; empty = what fwm shows on `output`"),

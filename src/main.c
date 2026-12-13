@@ -360,6 +360,7 @@ static void engine_frame(Engine *e, float dt) {
     in.react[2] = c->r_cursor;
     in.react[3] = c->r_windows;
     in.ambw = e->ambw * c->r_ambient_wallpaper;
+    in.ambpic = c->ambient_picture;
     in.side = e->f.side;
     in.bright = e->bright;
     in.tint = e->g.amb_on ? c->r_ambient_color : 0;
