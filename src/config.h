@@ -1,27 +1,53 @@
 #ifndef MIRA_CONFIG_H
 #define MIRA_CONFIG_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
+#define MAX_KINDS 64
+
 typedef struct {
-    char output[64];   /* monitor mira lives on; empty = the smallest one */
-    char mirror[64];   /* monitor whose windows drive the picture; empty = any other */
-    float fps;         /* frame cap */
-    float scale;       /* render resolution relative to the monitor */
-    float opacity;     /* 1 = opaque, below 1 the wallpaper shows through */
-    float idle;        /* seconds without events before scenes start rotating */
-    float scene;       /* seconds one scene lasts while idle */
-    float transition;  /* seconds a crossfade takes */
-    float speed;       /* global time multiplier */
-    float theme;       /* 0..1, how hard colours are pulled to the fwm palette */
-    float favorites;   /* 0..1, chance an idle rotation picks a saved favourite */
-    float wallpaper;   /* 0..1, share of scenes built on the wallpaper */
-    char wallpaper_path[512]; /* empty = whatever fwm shows on `output` */
-    uint64_t seed;     /* start seed, 0 = random */
+    /* [general] */
+    char output[64];
+    char mirror[64];
+    float fps, scale, opacity, speed;
+    /* [scenes] */
+    float idle, duration, transition;
+    float w_abstract, w_wallpaper, w_simulation;
+    float favorites;
+    uint64_t seed;
+    /* [families] — per-kind weight, indexed like gen_kind_name() */
+    float family[MAX_KINDS];
+    /* [react] — what drives what; 0 switches a link off */
+    float r_windows, r_window_events, r_focus, r_desktops;
+    float r_audio_energy, r_audio_bass, r_audio_treble, r_beat;
+    float r_ambient_color, r_ambient_wallpaper, r_cursor, r_theme;
+    /* [audio] */
+    bool audio;
+    char audio_source[128];
+    float audio_gain;
+    /* [ambient] */
+    bool ambient;
+    float ambient_fps;
+    /* [wallpaper] */
+    char wallpaper_path[512];
+    /* [time] */
+    bool time;
+    float night_start, night_end, night_brightness, night_speed;
+    /* [taste] */
+    bool taste;
+    float taste_learn, taste_breed;
+    /* [sim] */
+    float physarum_agents, rd_steps, fluid_res;
 } Config;
 
 void config_defaults(Config *c);
-/* Reads ~/.config/mira/config.toml if it exists. Flat TOML: key = value. */
-void config_load(Config *c);
+/* Reads the config file over the defaults. Returns its mtime (0 if absent). */
+long long config_load(Config *c);
+const char *config_path(void);
+/* mtime of the config file now, 0 if absent */
+long long config_mtime(void);
+/* Writes the fully commented default config to path. */
+int config_write_template(const char *path);
 
 #endif

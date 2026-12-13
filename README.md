@@ -19,12 +19,32 @@ or wrapped round a turning planet. Picking a new wallpaper in fwm reaches mira
 within a few seconds. The top bit of a seed says which kind it is, so a seed
 always means the same picture.
 
-The desktop drives it. Windows on the mirrored monitor bend the picture where
-they stand (swirl, lens, ripple or pinch — the scene decides), opening and
-closing windows jolt the parameters, focus makes a window pulse, every fwm
-desktop has its own world for the day, and colours lean towards the palette
-fwm derives from the wallpaper. With nothing happening for `idle` seconds the
-scenes start to crossfade on their own.
+Three kinds are not shaders but simulations that grow instead of looping
+(compute shaders, GLES 3.1): **slime** — 400k Physarum agents of up to three
+species laying and following trails, some of them drawn to the bright parts of
+the wallpaper; **reaction** — Gray-Scott reaction-diffusion (coral, mitosis,
+worms, mazes…) whose feed rate follows the wallpaper; **fluid** — stable
+fluids in which the wallpaper is the paint.
+
+What drives it, each link with its own weight in `[react]`:
+
+- **windows** on the mirrored monitor bend the picture where they stand
+  (swirl, lens, ripple or pinch), push the fluid, seed the reaction and lure
+  the slime; opening and closing windows jolt the parameters; focus pulses;
+- **desktops** — every fwm desktop has its own world for the day;
+- **sound** — whatever is playing (the monitor of the default sink): bass
+  swells the scene, beats kick and flash it, treble sparkles;
+- **ambient** — mira watches the other monitor (small and slow, through
+  ext-image-copy-capture): its colour tints the picture like ambilight, and
+  while a film is playing the scenes bend the film instead of the wallpaper;
+- **cursor** (off by default) — the pointer swirls the scene, clicks splash;
+- **time** — dimmer and slower at night;
+- **taste** — `mira fav` is a like, skipping a scene within 30 s is a dislike;
+  mira weights kinds accordingly and sometimes breeds two favourites (a seed
+  is a genome: kind, shape, space bending, colour and behaviour genes).
+
+With nothing happening for `idle` seconds the scenes start to crossfade on
+their own.
 
 It is a `background` layer-shell surface: under every window, never focused,
 clicks fall through. When nothing of it is visible the compositor stops asking
@@ -37,38 +57,32 @@ cmake -S . -B build -G Ninja && ninja -C build
 cmake --install build --prefix ~/.local
 ```
 
-Needs wayland-client, wayland-egl, EGL, GLES 3, zlib, wayland-scanner, and
-ffmpeg at run time to decode the wallpaper.
+Needs wayland-client, wayland-cursor, wayland-egl, EGL, GLES 3 (3.1 for the
+slime), zlib, libpulse-simple, wayland-scanner, and ffmpeg at run time to
+decode the wallpaper.
 
 ## Use
 
 ```sh
-mira               # run (put it in fwm's [startup] exec)
-mira next          # crossfade to a new random scene
-mira fav           # save the current scene to ~/.local/state/mira/favorites
-mira show 0x...    # crossfade to a given seed
-mira shot [SEED] [-t SEC] [-o FILE] [-s WxH]   # render offscreen to PNG
-mira sheet [N] [SEED] [FILE]                   # contact sheet of N scenes
-mira check [N]                                 # compile N scenes, report failures
+mira                 # run (fwm [startup] exec)
+mira next            # new scene
+mira fav             # like the current scene
+mira show SEED|KIND  # crossfade to a seed or a kind: mira show ice
+mira now             # what is on screen
+mira outputs         # list monitors
+mira output NAME     # move mira to another monitor
+mira config          # write the commented config with every setting
+mira kinds           # every kind, its weight and the learnt taste
+mira shot [SEED|KIND] [-t SEC] [-o FILE] [-s WxH]   # render offscreen to PNG
+mira sheet [N] [SEED] [FILE] [KIND]                 # contact sheet
+mira check [N]                                      # compile scenes, run sims
 ```
 
 ## Config
 
-`~/.config/mira/config.toml`, flat keys:
-
-| key | default | |
-|---|---|---|
-| `output` | smallest monitor | where mira lives |
-| `mirror` | any other monitor | whose windows drive the picture |
-| `fps` | 30 | frame cap |
-| `scale` | 2.0 | render resolution relative to the monitor; above 1 is supersampling |
-| `opacity` | 1.0 | below 1 the wallpaper shows through |
-| `idle` | 60 | seconds without events before scenes rotate |
-| `scene` | 150 | seconds per scene while idle |
-| `transition` | 12 | crossfade seconds |
-| `speed` | 1.0 | time multiplier |
-| `theme` | 1.0 | pull towards fwm's palette, 0..1 |
-| `favorites` | 0.25 | chance an idle rotation picks a favourite |
-| `wallpaper` | 0.5 | share of scenes built on the wallpaper |
-| `wallpaper_path` | fwm's | image to use instead of what fwm shows |
-| `seed` | random | first scene |
+`~/.config/mira/config.toml`; `mira config` writes it with a comment on every
+key. Sections: `[general]` (monitor, fps, render scale), `[scenes]` (timing,
+shares of abstract / wallpaper / simulation), `[families]` (a weight per
+kind, 0 removes it), `[react]` (what drives what), `[audio]`, `[ambient]`,
+`[wallpaper]`, `[time]`, `[taste]`, `[sim]`. Edits apply within two seconds;
+changing the monitor or the scale restarts mira on its own.

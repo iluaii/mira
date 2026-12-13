@@ -2,12 +2,13 @@
 #include "gen.h"
 
 #include <EGL/eglext.h>
+#include <GLES2/gl2ext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wayland-egl.h>
 
-static GLuint shader(GLenum type, const char *src, char *err, size_t en) {
+GLuint gfx_compile(GLenum type, const char *src, char *err, size_t en) {
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
@@ -21,17 +22,13 @@ static GLuint shader(GLenum type, const char *src, char *err, size_t en) {
     return s;
 }
 
-static GLuint program(const char *fs, char *err, size_t en) {
-    GLuint v = shader(GL_VERTEX_SHADER, gen_vertex_src, err, en);
-    if (!v) return 0;
-    GLuint f = shader(GL_FRAGMENT_SHADER, fs, err, en);
-    if (!f) { glDeleteShader(v); return 0; }
+static GLuint link(GLuint a, GLuint b, char *err, size_t en) {
     GLuint p = glCreateProgram();
-    glAttachShader(p, v);
-    glAttachShader(p, f);
+    glAttachShader(p, a);
+    if (b) glAttachShader(p, b);
     glLinkProgram(p);
-    glDeleteShader(v);
-    glDeleteShader(f);
+    glDeleteShader(a);
+    if (b) glDeleteShader(b);
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
@@ -40,6 +37,19 @@ static GLuint program(const char *fs, char *err, size_t en) {
         return 0;
     }
     return p;
+}
+
+GLuint gfx_program(const char *vs, const char *fs, char *err, size_t en) {
+    if (!vs) {
+        /* a compute program */
+        GLuint c = gfx_compile(GL_COMPUTE_SHADER, fs, err, en);
+        return c ? link(c, 0, err, en) : 0;
+    }
+    GLuint v = gfx_compile(GL_VERTEX_SHADER, vs, err, en);
+    if (!v) return 0;
+    GLuint f = gfx_compile(GL_FRAGMENT_SHADER, fs, err, en);
+    if (!f) { glDeleteShader(v); return 0; }
+    return link(v, f, err, en);
 }
 
 static int common_init(Gfx *g) {
@@ -53,9 +63,9 @@ static int common_init(Gfx *g) {
     }
     glGenVertexArrays(1, &g->vao);
     char err[4096];
-    g->comp = program(gen_composite_src, err, sizeof err);
+    g->comp = gfx_program(gen_vertex_src, gen_composite_src, err, sizeof err);
     if (!g->comp) { fprintf(stderr, "mira: composite shader: %s\n", err); return -1; }
-    g->blit = program(gen_blit_src, err, sizeof err);
+    g->blit = gfx_program(gen_vertex_src, gen_blit_src, err, sizeof err);
     if (!g->blit) { fprintf(stderr, "mira: blit shader: %s\n", err); return -1; }
     g->c_uA = glGetUniformLocation(g->comp, "uA");
     g->c_uB = glGetUniformLocation(g->comp, "uB");
@@ -66,9 +76,29 @@ static int common_init(Gfx *g) {
     g->b_uRes = glGetUniformLocation(g->blit, "uRes");
     g->b_uOpacity = glGetUniformLocation(g->blit, "uOpacity");
     g->b_uT = glGetUniformLocation(g->blit, "uT");
+    g->b_uBright = glGetUniformLocation(g->blit, "uBright");
+    g->b_uTint = glGetUniformLocation(g->blit, "uTint");
+    g->b_uSpark = glGetUniformLocation(g->blit, "uSpark");
+    g->b_uFlash = glGetUniformLocation(g->blit, "uFlash");
+    g->b_uAmbCol = glGetUniformLocation(g->blit, "uAmbCol");
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
+    /* until something real arrives both samplers point at one black texel */
+    static const uint8_t black[4] = {0, 0, 0, 255};
+    gfx_set_wall(g, black, 1, 1);
+    gfx_set_amb(g, black, 1, 1);
+    g->amb_on = false;
     return 0;
+}
+
+static EGLContext make_context(Gfx *g, EGLConfig cfg) {
+    /* 3.1 for compute shaders (the simulations); 3.0 still runs every shader scene */
+    EGLint a31[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
+    EGLContext c = eglCreateContext(g->dpy, cfg, EGL_NO_CONTEXT, a31);
+    if (c != EGL_NO_CONTEXT) { g->es31 = true; return c; }
+    EGLint a30[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+    g->es31 = false;
+    return eglCreateContext(g->dpy, cfg, EGL_NO_CONTEXT, a30);
 }
 
 int gfx_init_wayland(Gfx *g, struct wl_display *d, struct wl_egl_window *win, bool alpha) {
@@ -80,13 +110,11 @@ int gfx_init_wayland(Gfx *g, struct wl_display *d, struct wl_egl_window *win, bo
     EGLint attr[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                      EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, alpha ? 8 : 0,
                      EGL_NONE};
-    EGLConfig cfg;
     EGLint n = 0;
-    if (!eglChooseConfig(g->dpy, attr, &cfg, 1, &n) || n < 1) { fprintf(stderr, "mira: no EGL config\n"); return -1; }
-    EGLint cattr[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
-    g->ctx = eglCreateContext(g->dpy, cfg, EGL_NO_CONTEXT, cattr);
+    if (!eglChooseConfig(g->dpy, attr, &g->cfg, 1, &n) || n < 1) { fprintf(stderr, "mira: no EGL config\n"); return -1; }
+    g->ctx = make_context(g, g->cfg);
     if (g->ctx == EGL_NO_CONTEXT) { fprintf(stderr, "mira: no GLES3 context\n"); return -1; }
-    g->surf = eglCreateWindowSurface(g->dpy, cfg, (EGLNativeWindowType)win, NULL);
+    g->surf = eglCreateWindowSurface(g->dpy, g->cfg, (EGLNativeWindowType)win, NULL);
     if (g->surf == EGL_NO_SURFACE) { fprintf(stderr, "mira: no EGL surface\n"); return -1; }
     eglMakeCurrent(g->dpy, g->surf, g->surf, g->ctx);
     eglSwapInterval(g->dpy, 0);
@@ -100,12 +128,17 @@ int gfx_init_offscreen(Gfx *g) {
     g->dpy = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
     if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL)) { fprintf(stderr, "mira: no surfaceless EGL\n"); return -1; }
     eglBindAPI(EGL_OPENGL_ES_API);
-    EGLint cattr[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
-    g->ctx = eglCreateContext(g->dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, cattr);
+    g->ctx = make_context(g, EGL_NO_CONFIG_KHR);
     if (g->ctx == EGL_NO_CONTEXT) { fprintf(stderr, "mira: no GLES3 context\n"); return -1; }
     g->surf = EGL_NO_SURFACE;
     eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx);
     return common_init(g);
+}
+
+void gfx_destroy(Gfx *g) {
+    eglMakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (g->surf != EGL_NO_SURFACE) eglDestroySurface(g->dpy, g->surf);
+    eglDestroyContext(g->dpy, g->ctx);
 }
 
 static void make_target(Gfx *g, GLuint *fbo, GLuint *tex, int w, int h) {
@@ -150,27 +183,26 @@ void gfx_resize(Gfx *g, int w, int h, float scale) {
 }
 
 int gfx_load(Gfx *g, int slot, const char *src, char *err, size_t en) {
-    GLuint p = program(src, err, en);
+    GLuint p = gfx_program(gen_vertex_src, src, err, en);
     if (!p) return -1;
+    gfx_unload(g, slot);
     SceneProg *s = &g->scene[slot];
-    if (s->prog) glDeleteProgram(s->prog);
     s->prog = p;
-    s->uRes = glGetUniformLocation(p, "uRes");
-    s->uT = glGetUniformLocation(p, "uT");
-    s->uEnergy = glGetUniformLocation(p, "uEnergy");
-    s->uP = glGetUniformLocation(p, "uP");
-    s->uWin = glGetUniformLocation(p, "uWin");
-    s->uWinI = glGetUniformLocation(p, "uWinI");
-    s->uNWin = glGetUniformLocation(p, "uNWin");
-    s->uPal = glGetUniformLocation(p, "uPal");
-    s->uPrev = glGetUniformLocation(p, "uPrev");
-    s->uWall = glGetUniformLocation(p, "uWall");
+#define U(n) s->n = glGetUniformLocation(p, #n)
+    U(uRes); U(uT); U(uEnergy); U(uP); U(uWin); U(uWinI); U(uNWin); U(uPal); U(uPrev); U(uWall);
+    U(uAmb); U(uAudio); U(uBeat); U(uAmbW); U(uAmbOn); U(uSide); U(uMouse); U(uReact);
+#undef U
     return 0;
 }
 
-void gfx_set_wall(Gfx *g, const uint8_t *rgba, int w, int h) {
-    if (!g->wall) glGenTextures(1, &g->wall);
-    glBindTexture(GL_TEXTURE_2D, g->wall);
+void gfx_unload(Gfx *g, int slot) {
+    if (g->scene[slot].prog) glDeleteProgram(g->scene[slot].prog);
+    memset(&g->scene[slot], 0, sizeof g->scene[slot]);
+}
+
+static void set_tex(GLuint *t, const uint8_t *rgba, int w, int h) {
+    if (!*t) glGenTextures(1, t);
+    glBindTexture(GL_TEXTURE_2D, *t);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     glGenerateMipmap(GL_TEXTURE_2D);
@@ -178,12 +210,21 @@ void gfx_set_wall(Gfx *g, const uint8_t *rgba, int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
+}
+
+void gfx_set_wall(Gfx *g, const uint8_t *rgba, int w, int h) {
+    set_tex(&g->wall, rgba, w, h);
     g->wall_w = w;
     g->wall_h = h;
 }
 
+void gfx_set_amb(Gfx *g, const uint8_t *rgba, int w, int h) {
+    set_tex(&g->amb, rgba, w, h);
+    g->amb_on = true;
+}
+
 void gfx_promote(Gfx *g) {
-    if (g->scene[0].prog) glDeleteProgram(g->scene[0].prog);
+    gfx_unload(g, 0);
     g->scene[0] = g->scene[1];
     memset(&g->scene[1], 0, sizeof g->scene[1]);
     /* swap the scene targets so slot 0's last frame is the one we just showed */
@@ -192,42 +233,54 @@ void gfx_promote(Gfx *g) {
     g->fbo_scene[1] = f; g->tex_scene[1] = t;
 }
 
-void gfx_render(Gfx *g, const FrameIn *in, bool two) {
+void gfx_draw_scene(Gfx *g, int slot, const FrameIn *in) {
+    SceneProg *s = &g->scene[slot];
+    if (!s->prog) return;
     glBindVertexArray(g->vao);
     glViewport(0, 0, g->rw, g->rh);
-    int n = two && g->scene[1].prog ? 2 : 1;
-    for (int i = 0; i < n; i++) {
-        SceneProg *s = &g->scene[i];
-        if (!s->prog) continue;
-        glBindFramebuffer(GL_FRAMEBUFFER, g->fbo_scene[i]);
-        glUseProgram(s->prog);
-        glUniform2f(s->uRes, (float)g->rw, (float)g->rh);
-        glUniform1f(s->uT, in->t);
-        glUniform1f(s->uEnergy, in->energy);
-        glUniform4fv(s->uP, 4, in->P);
-        glUniform4fv(s->uWin, 12, &in->win[0][0]);
-        glUniform4fv(s->uWinI, 12, &in->wini[0][0]);
-        glUniform1i(s->uNWin, in->nwin);
-        glUniform3fv(s->uPal, 4, &in->pal[0][0]);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, g->tex_out[g->cur]);
-        glUniform1i(s->uPrev, 0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, g->wall);
-        glUniform1i(s->uWall, 1);
-        glActiveTexture(GL_TEXTURE0);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g->fbo_scene[slot]);
+    glUseProgram(s->prog);
+    glUniform2f(s->uRes, (float)g->rw, (float)g->rh);
+    glUniform1f(s->uT, in->t);
+    glUniform1f(s->uEnergy, in->energy);
+    glUniform4fv(s->uP, 4, in->P);
+    glUniform4fv(s->uWin, 12, &in->win[0][0]);
+    glUniform4fv(s->uWinI, 12, &in->wini[0][0]);
+    glUniform1i(s->uNWin, in->nwin);
+    glUniform3fv(s->uPal, 4, &in->pal[0][0]);
+    glUniform4fv(s->uAudio, 1, in->audio);
+    glUniform1f(s->uBeat, in->beat);
+    glUniform1f(s->uAmbW, g->amb_on ? in->ambw : 0.0f);
+    glUniform1f(s->uAmbOn, g->amb_on ? 1.0f : 0.0f);
+    glUniform1f(s->uSide, in->side);
+    glUniform4fv(s->uMouse, 1, in->mouse);
+    glUniform4fv(s->uReact, 1, in->react);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g->tex_out[g->cur]);
+    glUniform1i(s->uPrev, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, g->wall);
+    glUniform1i(s->uWall, 1);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, g->amb);
+    glUniform1i(s->uAmb, 2);
+    glActiveTexture(GL_TEXTURE0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void gfx_finish(Gfx *g, const FrameIn *in, bool two) {
+    glBindVertexArray(g->vao);
+    glViewport(0, 0, g->rw, g->rh);
     int next = g->cur ^ 1;
     glBindFramebuffer(GL_FRAMEBUFFER, g->fbo_out[next]);
     glUseProgram(g->comp);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g->tex_scene[0]);
     glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, g->tex_scene[n == 2 ? 1 : 0]);
+    glBindTexture(GL_TEXTURE_2D, g->tex_scene[two ? 1 : 0]);
     glUniform1i(g->c_uA, 0);
     glUniform1i(g->c_uB, 1);
-    glUniform1f(g->c_uMix, n == 2 ? in->mix : 0.0f);
+    glUniform1f(g->c_uMix, two ? in->mix : 0.0f);
     glUniform1f(g->c_uT, in->clock);
     glUniform1i(g->c_uStyle, in->style);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -242,6 +295,11 @@ void gfx_render(Gfx *g, const FrameIn *in, bool two) {
     glUniform2f(g->b_uRes, (float)g->w, (float)g->h);
     glUniform1f(g->b_uOpacity, in->opacity);
     glUniform1f(g->b_uT, in->clock);
+    glUniform1f(g->b_uBright, in->bright);
+    glUniform1f(g->b_uTint, g->amb_on ? in->tint : 0.0f);
+    glUniform1f(g->b_uSpark, in->spark);
+    glUniform1f(g->b_uFlash, in->flash);
+    glUniform3fv(g->b_uAmbCol, 1, in->ambcol);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 

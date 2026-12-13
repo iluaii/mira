@@ -1,16 +1,8 @@
 /*
  * mira — living shader wallpaper for a second monitor under fwm.
- *
- *   mira                 run on the configured monitor
- *   mira next            crossfade to a new random scene
- *   mira show SEED       crossfade to a given scene
- *   mira fav             save the current scene to favourites
- *   mira shot [SEED] [-t SEC] [-o FILE] [-s WxH]   render a frame offscreen
- *   mira sheet [N] [SEED]                          contact sheet of N scenes
- *   mira check [N] [SEED]                          compile N scenes, report failures
+ * `mira help` lists the commands.
  */
 #define _GNU_SOURCE
-#include <errno.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -22,13 +14,17 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "audio.h"
 #include "config.h"
 #include "fwm.h"
 #include "gen.h"
 #include "gfx.h"
 #include "png.h"
+#include "sim.h"
 #include "wall.h"
 #include "wl.h"
+
+static char **g_argv;
 
 static double mono(void) {
     struct timespec ts;
@@ -51,16 +47,56 @@ static void state_path(char *out, size_t n, const char *file) {
     char dir[400];
     if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/mira", xdg);
     else snprintf(dir, sizeof dir, "%s/.local/state/mira", home ? home : ".");
-    char tmp[400];
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    mkdir(tmp, 0755);
+    for (char *p = dir + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(dir, 0755); *p = '/'; }
+    mkdir(dir, 0755);
     snprintf(out, n, "%s/%s", dir, file);
 }
 
 static void runtime_path(char *out, size_t n, const char *file) {
     const char *r = getenv("XDG_RUNTIME_DIR");
     snprintf(out, n, "%s/mira.%s", r && *r ? r : "/tmp", file);
+}
+
+static int sim_index(int kind) { return kind - (gen_kind_count() - 3); }
+
+/* ---------- taste: per-kind weights learnt from likes and skips ---------- */
+
+static void taste_load(float w[MAX_KINDS]) {
+    for (int i = 0; i < MAX_KINDS; i++) w[i] = 1;
+    char path[512];
+    state_path(path, sizeof path, "taste");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char name[64];
+    float v;
+    while (fscanf(f, "%63s %f", name, &v) == 2)
+        for (int k = 0; k < gen_kind_count(); k++)
+            if (!strcmp(gen_kind_name(k), name)) w[k] = v;
+    fclose(f);
+}
+
+static void taste_save(const float w[MAX_KINDS]) {
+    char path[512];
+    state_path(path, sizeof path, "taste");
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int k = 0; k < gen_kind_count(); k++) fprintf(f, "%s %.3f\n", gen_kind_name(k), w[k]);
+    fclose(f);
+}
+
+static int load_favorites(uint64_t *seeds, int max) {
+    char path[512];
+    state_path(path, sizeof path, "favorites");
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int n = 0;
+    char line[512];
+    while (n < max && fgets(line, sizeof line, f)) {
+        uint64_t s = strtoull(line, NULL, 0);
+        if (s) seeds[n++] = s;
+    }
+    fclose(f);
+    return n;
 }
 
 /* ---------- engine ---------- */
@@ -70,22 +106,30 @@ typedef struct {
     Gfx g;
     Fwm f;
     bool live;
-    double t;
+    double t, clock;
     float P[16], PT[16];
     double next_wander;
-    uint64_t seed_cur, seed_next;
-    SceneInfo info_cur, info_next;
+    /* slots: 0 is shown, 1 is fading in */
+    uint64_t seed[2];
+    char desc[2][256];
+    Sim *sim[2];
     bool trans;
     float mix;
     int style;
     double last_switch;
-    double clock;
     char wall_path[1024];
     long long wall_mtime;
     char output[64];
+    float taste[MAX_KINDS];
+    /* inputs, smoothed */
+    AudioState au;
+    int beats_seen;
+    float flash;
+    float mouse[4];
+    float ambw, ambcol[3], motion;
+    float bright, speedmul;
 } Engine;
 
-/* (Re)loads the wallpaper if the path or the file changed. */
 static void wall_sync(Engine *e, bool force) {
     char path[1024] = "";
     long long mt = 0;
@@ -110,15 +154,35 @@ static void wall_sync(Engine *e, bool force) {
     free(px);
 }
 
-static int load_scene(Engine *e, int slot, uint64_t seed, SceneInfo *info, uint64_t *used) {
-    char err[4096];
-    for (int tries = 0; tries < 8; tries++,
-             seed = ((seed * 6364136223846793005ULL + 1442695040888963407ULL) & ~GEN_WALL_BIT) | (seed & GEN_WALL_BIT)) {
-        char *src = gen_scene(seed, info);
-        int rc = gfx_load(&e->g, slot, src, err, sizeof err);
-        if (rc == 0) { free(src); *used = seed; return 0; }
-        fprintf(stderr, "mira: scene 0x%016llx failed to compile (%s):\n%s\n", (unsigned long long)seed, info->desc, err);
-        free(src);
+static int load_scene(Engine *e, int slot, uint64_t seed) {
+    for (int tries = 0; tries < 8; tries++) {
+        int kind = gen_seed_kind(seed);
+        if (gen_is_sim(kind)) {
+            Sim *s = sim_create(&e->g, sim_index(kind), seed, &e->cfg, e->desc[slot], sizeof e->desc[slot]);
+            if (s) {
+                gfx_unload(&e->g, slot);
+                sim_destroy(e->sim[slot]);
+                e->sim[slot] = s;
+                e->seed[slot] = seed;
+                return 0;
+            }
+            fprintf(stderr, "mira: %s cannot run here, picking another scene\n", gen_kind_name(kind));
+        } else {
+            char err[4096];
+            SceneInfo info;
+            char *src = gen_scene(seed, &info);
+            if (src && gfx_load(&e->g, slot, src, err, sizeof err) == 0) {
+                free(src);
+                sim_destroy(e->sim[slot]);
+                e->sim[slot] = NULL;
+                e->seed[slot] = seed;
+                snprintf(e->desc[slot], sizeof e->desc[slot], "%s", info.desc);
+                return 0;
+            }
+            fprintf(stderr, "mira: scene 0x%016llx failed to compile (%s):\n%s\n", (unsigned long long)seed, info.desc, err);
+            free(src);
+        }
+        seed = gen_seed((kind + 1) % gen_kind_count(), rnd64());
     }
     return -1;
 }
@@ -126,64 +190,109 @@ static int load_scene(Engine *e, int slot, uint64_t seed, SceneInfo *info, uint6
 static void finish_transition(Engine *e) {
     if (!e->trans) return;
     gfx_promote(&e->g);
-    e->seed_cur = e->seed_next;
-    e->info_cur = e->info_next;
+    sim_destroy(e->sim[0]);
+    e->sim[0] = e->sim[1];
+    e->sim[1] = NULL;
+    e->seed[0] = e->seed[1];
+    memcpy(e->desc[0], e->desc[1], sizeof e->desc[0]);
     e->trans = false;
     e->mix = 0;
 }
 
 static void start_transition(Engine *e, uint64_t seed, double now) {
     finish_transition(e);
-    uint64_t used;
-    if (load_scene(e, 1, seed, &e->info_next, &used) != 0) return;
-    e->seed_next = used;
+    if (load_scene(e, 1, seed) != 0) return;
     e->trans = true;
     e->mix = 0;
     e->style = (int)(rnd64() % 4);
     e->last_switch = now;
-    /* a new world deserves new numbers */
     for (int i = 0; i < 16; i++) e->PT[i] = rndf();
-    if (e->live) fprintf(stderr, "mira: -> 0x%016llx  %s\n", (unsigned long long)used, e->info_next.desc);
+    if (e->live) fprintf(stderr, "mira: -> 0x%016llx  %s\n", (unsigned long long)e->seed[1], e->desc[1]);
 }
 
-static uint64_t pick_favorite(void) {
-    char path[512];
-    state_path(path, sizeof path, "favorites");
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    uint64_t seeds[256];
-    int n = 0;
-    char line[512];
-    while (n < 256 && fgets(line, sizeof line, f)) {
-        uint64_t s = strtoull(line, NULL, 0);
-        if (s) seeds[n++] = s;
+/* a kind drawn from config weights x learnt taste */
+static int pick_kind(Engine *e) {
+    float w[MAX_KINDS], tot = 0;
+    int in_cat[3] = {0, 0, 0};
+    for (int k = 0; k < gen_kind_count(); k++) in_cat[gen_kind_cat(k)]++;
+    for (int k = 0; k < gen_kind_count(); k++) {
+        int cat = gen_kind_cat(k);
+        float cw = cat == GEN_CAT_ABSTRACT ? e->cfg.w_abstract : cat == GEN_CAT_WALL ? e->cfg.w_wallpaper : e->cfg.w_simulation;
+        if (gen_is_sim(k) && sim_index(k) == SIM_SLIME && !e->g.es31) cw = 0;
+        /* a group's share does not depend on how many kinds it has */
+        w[k] = fmaxf(cw, 0) * fmaxf(e->cfg.family[k], 0) * (e->cfg.taste ? e->taste[k] : 1) / in_cat[cat];
+        tot += w[k];
     }
-    fclose(f);
-    return n ? seeds[rnd64() % n] : 0;
+    if (tot <= 0) return 0;
+    float x = rndf() * tot;
+    for (int k = 0; k < gen_kind_count(); k++) { if (x < w[k]) return k; x -= w[k]; }
+    return gen_kind_count() - 1;
 }
 
-static uint64_t random_seed(Engine *e) {
-    if (e->cfg.favorites > 0 && rndf() < e->cfg.favorites) {
-        uint64_t s = pick_favorite();
-        if (s && s != e->seed_cur) return s;
+static uint64_t next_seed(Engine *e) {
+    uint64_t favs[256];
+    int nf = load_favorites(favs, 256);
+    if (nf >= 2 && e->cfg.taste && rndf() < e->cfg.taste_breed) {
+        uint64_t a = favs[rnd64() % nf], b = favs[rnd64() % nf];
+        if (e->live) fprintf(stderr, "mira: breeding 0x%016llx x 0x%016llx\n", (unsigned long long)a, (unsigned long long)b);
+        return gen_breed(a, b, rnd64());
     }
-    return gen_make_seed(rnd64(), e->cfg.wallpaper);
+    if (nf >= 1 && rndf() < e->cfg.favorites) {
+        uint64_t s = favs[rnd64() % nf];
+        if (s != e->seed[0]) return s;
+    }
+    return gen_seed(pick_kind(e), rnd64());
+}
+
+static void like(Engine *e, uint64_t seed) {
+    int k = gen_seed_kind(seed);
+    e->taste[k] = fminf(e->taste[k] * (1 + 0.3f * e->cfg.taste_learn), 4.0f);
+    taste_save(e->taste);
+}
+
+static void skip(Engine *e, uint64_t seed) {
+    int k = gen_seed_kind(seed);
+    e->taste[k] = fmaxf(e->taste[k] * (1 - 0.12f * e->cfg.taste_learn), 0.2f);
+    taste_save(e->taste);
+}
+
+/* 0 by day, 1 deep in the night, an hour of dusk and of dawn in between */
+static float night_factor(const Config *c) {
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    float h = tm.tm_hour + tm.tm_min / 60.0f;
+    float len = fmodf(c->night_end - c->night_start + 48, 24);
+    if (len <= 0) return 0;
+    float into = fmodf(h - c->night_start + 48, 24);   /* hours since night began */
+    if (into <= len) return fminf(fminf(into + 0.5f, len - into + 0.5f), 1.0f);
+    return 0;
+}
+
+static float frame_energy(Engine *e) {
+    return e->f.energy * e->cfg.r_window_events + e->au.level * e->cfg.r_audio_energy * 0.6f;
 }
 
 static void engine_step(Engine *e, double now, float dt) {
     Fwm *f = &e->f;
+    Config *c = &e->cfg;
     if (e->live) fwm_update(f, now, dt);
     if (f->kick) {
-        for (int i = 0; i < 3; i++) e->PT[rnd64() & 15] = rndf();
+        int n = (int)(3 * c->r_window_events + 0.5f);
+        for (int i = 0; i < n; i++) e->PT[rnd64() & 15] = rndf();
         f->kick = false;
     }
     if (f->desktop_changed) {
         f->desktop_changed = false;
-        /* every desktop has its own world for the day */
-        uint64_t day = (uint64_t)time(NULL) / 86400;
-        uint64_t s = (day * 1000003ULL + (uint64_t)f->desktop * 7919ULL) ^ 0x6D697261ULL;
-        s ^= s >> 31; s *= 0x9E3779B97F4A7C15ULL;
-        start_transition(e, gen_make_seed(s, e->cfg.wallpaper), now);
+        if (c->r_desktops > 0 && rndf() < c->r_desktops) {
+            /* every desktop has its own world for the day */
+            uint64_t day = (uint64_t)time(NULL) / 86400;
+            uint64_t keep = rng_s;
+            rng_s = (day * 1000003ULL + (uint64_t)f->desktop * 7919ULL) ^ 0x6D697261ULL;
+            uint64_t seed = gen_seed(pick_kind(e), rnd64());
+            rng_s = keep;
+            start_transition(e, seed, now);
+        }
     }
     if (now >= e->next_wander) {
         for (int i = 0; i < 2; i++) {
@@ -193,37 +302,83 @@ static void engine_step(Engine *e, double now, float dt) {
         }
         e->next_wander = now + 3 + rndf() * 5;
     }
-    float pr = 1 - expf(-dt * (0.12f + f->energy * 0.5f));
-    for (int i = 0; i < 16; i++) e->P[i] += (e->PT[i] - e->P[i]) * pr;
-    e->t += dt * e->cfg.speed * (1 + f->energy * 1.2f);
-    e->clock += dt;
 
-    if (e->live && !e->trans && now - f->last_event > e->cfg.idle && now - e->last_switch > e->cfg.scene)
-        start_transition(e, random_seed(e), now);
+    if (c->audio && e->live) e->au = audio_get();
+    else memset(&e->au, 0, sizeof e->au);
+    if (e->au.beats != e->beats_seen) {
+        e->beats_seen = e->au.beats;
+        e->flash = 1;
+        f->energy += 0.25f * c->r_beat;
+    }
+    e->flash *= expf(-dt * 6);
+
+    float energy = frame_energy(e);
+    float pr = 1 - expf(-dt * (0.12f + energy * 0.5f));
+    for (int i = 0; i < 16; i++) e->P[i] += (e->PT[i] - e->P[i]) * pr;
+
+    float nf = c->time && e->live ? night_factor(c) : 0;
+    e->bright = 1 + (c->night_brightness - 1) * nf;
+    e->speedmul = 1 + (c->night_speed - 1) * nf;
+    e->t += dt * c->speed * e->speedmul * (1 + energy * 1.2f);
+    e->clock += dt;
+    e->mouse[2] *= expf(-dt * 3);
+
+    if (e->live && !e->trans && now - f->last_event > c->idle && now - e->last_switch > c->duration)
+        start_transition(e, next_seed(e), now);
     if (e->trans) {
-        e->mix += dt / e->cfg.transition;
+        e->mix += dt / fmaxf(c->transition, 0.1f);
         if (e->mix >= 1) finish_transition(e);
     }
 }
 
-static void engine_frame(Engine *e) {
+static void engine_frame(Engine *e, float dt) {
+    Config *c = &e->cfg;
     FrameIn in;
     memset(&in, 0, sizeof in);
     in.t = (float)fmod(e->t, 3600.0);
-    in.energy = e->f.energy;
+    in.energy = frame_energy(e);
     in.mix = e->mix;
     in.clock = (float)fmod(e->clock, 1000.0);
     in.style = e->style;
     memcpy(in.P, e->P, sizeof in.P);
     in.nwin = fwm_pack(&e->f, in.win, in.wini);
-    memcpy(in.pal, e->f.pal, sizeof in.pal);
-    in.opacity = e->cfg.opacity;
-    gfx_render(&e->g, &in, e->trans);
+    for (int i = 0; i < in.nwin; i++) in.wini[i][1] *= c->r_focus;
+    /* r_theme blends fwm's palette with a neutral dusk */
+    static const float neutral[4][3] = {{.05f, .04f, .07f}, {.30f, .22f, .35f}, {.93f, .55f, .30f}, {.95f, .93f, .90f}};
+    float th = fminf(fmaxf(c->r_theme, 0), 1);
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 3; j++) in.pal[i][j] = neutral[i][j] + (e->f.pal[i][j] - neutral[i][j]) * th;
+    in.opacity = c->opacity;
+    in.audio[0] = e->au.bass;
+    in.audio[1] = e->au.mid;
+    in.audio[2] = e->au.treble;
+    in.audio[3] = e->au.level;
+    in.beat = e->au.beat * c->r_beat;
+    memcpy(in.mouse, e->mouse, sizeof in.mouse);
+    in.react[0] = c->r_audio_bass;
+    in.react[1] = c->r_audio_treble;
+    in.react[2] = c->r_cursor;
+    in.react[3] = c->r_windows;
+    in.ambw = e->ambw * c->r_ambient_wallpaper;
+    in.side = e->f.side;
+    in.bright = e->bright;
+    in.tint = e->g.amb_on ? c->r_ambient_color : 0;
+    in.spark = e->au.treble * c->r_audio_treble;
+    in.flash = e->flash * c->r_beat;
+    memcpy(in.ambcol, e->ambcol, sizeof in.ambcol);
+    int n = e->trans ? 2 : 1;
+    for (int s = 0; s < n; s++) {
+        if (e->sim[s]) sim_frame(e->sim[s], &e->g, s, &in, dt);
+        else gfx_draw_scene(&e->g, s, &in);
+    }
+    gfx_finish(&e->g, &in, e->trans);
 }
 
 static void engine_seed(Engine *e, uint64_t seed) {
     rng_s = seed ^ 0xA5A5A5A5DEADBEEFULL;
     for (int i = 0; i < 16; i++) e->P[i] = e->PT[i] = rndf();
+    e->bright = e->speedmul = 1;
+    for (int i = 0; i < 3; i++) e->ambcol[i] = 0.5f;
 }
 
 /* ---------- live ---------- */
@@ -235,10 +390,25 @@ static void on_sig(int s) {
     else sig_quit = 1;
 }
 
+static void apply_live(Engine *e, Wl *wl, const Config *old) {
+    Config *c = &e->cfg;
+    wl_set_input(wl, c->r_cursor > 0);
+    if (c->audio && (!old->audio || strcmp(c->audio_source, old->audio_source))) {
+        if (old->audio) audio_stop();
+        audio_start(c->audio_source, c->audio_gain);
+    }
+    if (!c->audio && old->audio) audio_stop();
+    if (c->audio) audio_set_gain(c->audio_gain);
+    if (c->ambient && !wl->cap.active) wl_capture_start(wl, c->mirror);
+    if (!c->ambient && wl->cap.active) { wl_capture_stop(wl); e->g.amb_on = false; }
+    if (strcmp(c->wallpaper_path, old->wallpaper_path)) wall_sync(e, true);
+}
+
 static int run_live(Config *cfg) {
     Engine *e = calloc(1, sizeof *e);
     e->cfg = *cfg;
     e->live = true;
+    long long cfg_mtime = config_mtime();
     Wl wl;
     if (wl_setup(&wl, cfg->output, cfg->opacity >= 1.0f) != 0) return 1;
     if (gfx_init_wayland(&e->g, wl.dpy, wl.egl, cfg->opacity < 1.0f) != 0) return 1;
@@ -246,18 +416,21 @@ static int run_live(Config *cfg) {
     double now = mono();
     fwm_init(&e->f, wl.name, cfg->mirror, now);
     snprintf(e->output, sizeof e->output, "%s", wl.name);
+    taste_load(e->taste);
     wall_sync(e, true);
-    double next_wall = now + 3;
+    Config none;
+    memset(&none, 0, sizeof none);
+    apply_live(e, &wl, &none);
 
-    uint64_t seed = cfg->seed ? cfg->seed : ((uint64_t)time(NULL) * 2654435761ULL) ^ ((uint64_t)getpid() << 32);
-    engine_seed(e, seed);
-    if (load_scene(e, 0, cfg->seed ? cfg->seed : gen_make_seed(rnd64(), cfg->wallpaper), &e->info_cur, &e->seed_cur) != 0) return 1;
-    fprintf(stderr, "mira: on %s %dx%d (render %dx%d), scene 0x%016llx  %s\n", wl.name, wl.w, wl.h, e->g.rw,
-            e->g.rh, (unsigned long long)e->seed_cur, e->info_cur.desc);
+    engine_seed(e, ((uint64_t)time(NULL) * 2654435761ULL) ^ ((uint64_t)getpid() << 32));
+    if (load_scene(e, 0, cfg->seed ? cfg->seed : next_seed(e)) != 0) return 1;
+    fprintf(stderr, "mira: on %s %dx%d (render %dx%d, %s), scene 0x%016llx  %s\n", wl.name, wl.w, wl.h, e->g.rw,
+            e->g.rh, e->g.es31 ? "GLES 3.1" : "GLES 3.0, no slime", (unsigned long long)e->seed[0], e->desc[0]);
     e->last_switch = now;
 
-    char pidfile[512];
+    char pidfile[512], curfile[512];
     runtime_path(pidfile, sizeof pidfile, "pid");
+    runtime_path(curfile, sizeof curfile, "current");
     FILE *pf = fopen(pidfile, "w");
     if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
 
@@ -269,8 +442,10 @@ static int run_live(Config *cfg) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    double last = now, next_frame = now;
-    double period = 1.0 / cfg->fps;
+    double last = now, next_frame = now, next_wall = now + 3, next_cfg = now + 2;
+    int clicks_seen = 0;
+    uint64_t shown = 0;
+    bool reexec = false;
     while (!sig_quit && !wl.closed) {
         now = mono();
         if (sig_next) {
@@ -280,90 +455,247 @@ static int run_live(Config *cfg) {
             uint64_t s = 0;
             FILE *sf = fopen(path, "r");
             if (sf) { char b[64]; if (fgets(b, sizeof b, sf)) s = strtoull(b, NULL, 0); fclose(sf); unlink(path); }
-            start_transition(e, s ? s : gen_make_seed(rnd64(), cfg->wallpaper), now);
+            /* moving on quickly from something is a vote against it */
+            if (!s && e->cfg.taste && now - e->last_switch < 30) skip(e, e->seed[e->trans ? 1 : 0]);
+            start_transition(e, s ? s : next_seed(e), now);
         }
         if (sig_fav) {
             sig_fav = 0;
             char path[512];
             state_path(path, sizeof path, "favorites");
             FILE *ff = fopen(path, "a");
-            uint64_t s = e->trans ? e->seed_next : e->seed_cur;
-            const char *d = e->trans ? e->info_next.desc : e->info_cur.desc;
-            if (ff) { fprintf(ff, "0x%016llx  %s\n", (unsigned long long)s, d); fclose(ff); }
-            fprintf(stderr, "mira: saved 0x%016llx\n", (unsigned long long)s);
+            int sl = e->trans ? 1 : 0;
+            if (ff) { fprintf(ff, "0x%016llx  %s\n", (unsigned long long)e->seed[sl], e->desc[sl]); fclose(ff); }
+            if (e->cfg.taste) like(e, e->seed[sl]);
+            fprintf(stderr, "mira: saved 0x%016llx\n", (unsigned long long)e->seed[sl]);
+        }
+        if (now >= next_cfg) {
+            next_cfg = now + 2;
+            long long mt = config_mtime();
+            if (mt != cfg_mtime) {
+                cfg_mtime = mt;
+                Config nc;
+                config_defaults(&nc);
+                config_load(&nc);
+                if (strcmp(nc.output, e->cfg.output) || nc.scale != e->cfg.scale || nc.opacity != e->cfg.opacity ||
+                    strcmp(nc.mirror, e->cfg.mirror)) {
+                    fprintf(stderr, "mira: monitor or resolution changed, restarting\n");
+                    reexec = true;
+                    break;
+                }
+                Config old = e->cfg;
+                e->cfg = nc;
+                apply_live(e, &wl, &old);
+                fprintf(stderr, "mira: config reloaded\n");
+            }
         }
         if (wl.resized) {
             wl.resized = false;
-            gfx_resize(&e->g, wl.w, wl.h, cfg->scale);
+            gfx_resize(&e->g, wl.w, wl.h, e->cfg.scale);
             wall_sync(e, true);
         }
         if (now >= next_wall) {
             wall_sync(e, false);
             next_wall = now + 3;
         }
+        if (e->cfg.ambient) wl_capture_tick(&wl, now, e->cfg.ambient_fps);
+        if (wl.cap.fresh) {
+            wl.cap.fresh = false;
+            gfx_set_amb(&e->g, wl.cap.small, wl.cap.sw, wl.cap.sh);
+            e->motion += (wl.cap.motion - e->motion) * 0.35f;
+        }
+        {   /* pointer */
+            float target = wl.ptr_in && e->cfg.r_cursor > 0 ? 1.0f : 0.0f;
+            e->mouse[3] += (target - e->mouse[3]) * 0.15f;
+            if (wl.ptr_in && wl.h > 0) {
+                float px = (2 * wl.ptr_x - wl.w) / wl.h, py = (wl.h - 2 * wl.ptr_y) / wl.h;
+                e->mouse[0] += (px - e->mouse[0]) * 0.4f;
+                e->mouse[1] += (py - e->mouse[1]) * 0.4f;
+            }
+            if (wl.clicks != clicks_seen) {
+                clicks_seen = wl.clicks;
+                e->mouse[2] = 1;
+                e->f.energy += 0.5f * e->cfg.r_cursor;
+                e->f.last_event = now;
+            }
+        }
         if (wl.frame_ready && now >= next_frame) {
             float dt = (float)(now - last);
             if (dt > 0.1f) dt = 0.1f;
             last = now;
+            /* is the mirrored monitor alive (a film playing), and what colour is it */
+            float alive = fminf(fmaxf((e->motion - 0.02f) / 0.08f, 0), 1);
+            e->ambw += (alive - e->ambw) * (1 - expf(-dt * (alive > e->ambw ? 0.8f : 0.2f)));
+            if (e->g.amb_on)
+                for (int k = 0; k < 3; k++) e->ambcol[k] += (wl.cap.avg[k] - e->ambcol[k]) * (1 - expf(-dt * 3));
             engine_step(e, now, dt);
-            engine_frame(e);
+            engine_frame(e, dt);
             wl_request_frame(&wl);
             gfx_present(&e->g);
-            next_frame += period;
-            if (next_frame < now) next_frame = now + period * 0.5;
+            next_frame += 1.0 / e->cfg.fps;
+            if (next_frame < now) next_frame = now + 0.5 / e->cfg.fps;
+            int sl = e->trans ? 1 : 0;
+            if (e->seed[sl] != shown) {
+                shown = e->seed[sl];
+                FILE *cf = fopen(curfile, "w");
+                if (cf) { fprintf(cf, "0x%016llx  %s\n", (unsigned long long)shown, e->desc[sl]); fclose(cf); }
+            }
         } else if (!wl.frame_ready && now - last > 1.0) {
-            /* hidden: keep fwm state and the clock sane without drawing */
-            float dt = (float)(now - last);
-            if (dt > 1.0f) dt = 1.0f;
+            /* hidden: keep fwm state sane without drawing */
+            fwm_update(&e->f, now, (float)fmin(now - last, 1.0));
             last = now;
-            fwm_update(&e->f, now, dt);
         }
 
         while (wl_display_prepare_read(wl.dpy) != 0) wl_display_dispatch_pending(wl.dpy);
         wl_display_flush(wl.dpy);
         struct pollfd pfd[2] = {{wl_display_get_fd(wl.dpy), POLLIN, 0}, {fwm_fd(&e->f), POLLIN, 0}};
-        int timeout = 1000;
-        if (wl.frame_ready) {
-            double wait = next_frame - mono();
-            timeout = wait <= 0 ? 0 : (int)(wait * 1000) + 1;
-        }
-        int pr = poll(pfd, pfd[1].fd >= 0 ? 2 : 1, timeout);
-        if (pr > 0 && (pfd[0].revents & POLLIN)) {
+        double wake = now + 1.0;
+        if (wl.frame_ready && next_frame < wake) wake = next_frame;
+        if (wl.cap.active && !wl.cap.frame && wl.cap.next < wake) wake = wl.cap.next;
+        double wait = wake - mono();
+        int timeout = wait <= 0 ? 0 : (int)(wait * 1000) + 1;
+        int prc = poll(pfd, pfd[1].fd >= 0 ? 2 : 1, timeout);
+        if (prc > 0 && (pfd[0].revents & POLLIN)) {
             if (wl_display_read_events(wl.dpy) < 0) break;
         } else {
             wl_display_cancel_read(wl.dpy);
         }
         if (pfd[0].revents & (POLLERR | POLLHUP)) break;
         wl_display_dispatch_pending(wl.dpy);
-        if (pr > 0 && pfd[1].fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP))) fwm_read(&e->f, mono());
+        if (prc > 0 && pfd[1].fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP))) fwm_read(&e->f, mono());
     }
     unlink(pidfile);
+    unlink(curfile);
+    if (e->cfg.audio) audio_stop();
     if (e->f.pid > 0) kill(e->f.pid, SIGTERM);
+    wl_capture_stop(&wl);
     wl_teardown(&wl);
+    if (reexec) {
+        execv("/proc/self/exe", g_argv);
+        perror("mira: restart");
+        return 1;
+    }
     return 0;
 }
 
 /* ---------- control ---------- */
 
-static int send_sig(int sig) {
+static int running_pid(void) {
     char path[512];
     runtime_path(path, sizeof path, "pid");
     FILE *f = fopen(path, "r");
     int pid = 0;
     if (f) { if (fscanf(f, "%d", &pid) != 1) pid = 0; fclose(f); }
+    if (pid > 0 && kill(pid, 0) != 0) pid = 0;
+    return pid;
+}
+
+static int send_sig(int sig) {
+    int pid = running_pid();
     if (pid <= 0 || kill(pid, sig) != 0) { fprintf(stderr, "mira: not running\n"); return 1; }
+    return 0;
+}
+
+/* monitors as the compositor names them, through a bare registry roundtrip */
+typedef struct { char name[16][64], desc[16][128]; int w[16], h[16], n; } OutList;
+static void ol_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp,
+                    const char *mk, const char *md, int32_t tr) {
+    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sp; (void)mk; (void)md; (void)tr;
+}
+static int ol_index(OutList *l, struct wl_output *o) { return (int)(intptr_t)wl_output_get_user_data(o) - 1; }
+static void ol_mode(void *d, struct wl_output *o, uint32_t fl, int32_t w, int32_t h, int32_t r) {
+    OutList *l = d;
+    (void)r;
+    int i = ol_index(l, o);
+    if ((fl & WL_OUTPUT_MODE_CURRENT) && i >= 0) { l->w[i] = w; l->h[i] = h; }
+}
+static void ol_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void ol_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
+static void ol_name(void *d, struct wl_output *o, const char *n) {
+    OutList *l = d;
+    int i = ol_index(l, o);
+    if (i >= 0) snprintf(l->name[i], 64, "%s", n);
+}
+static void ol_desc(void *d, struct wl_output *o, const char *s) {
+    OutList *l = d;
+    int i = ol_index(l, o);
+    if (i >= 0) snprintf(l->desc[i], 128, "%s", s);
+}
+static const struct wl_output_listener ol_lis = {ol_geom, ol_mode, ol_done, ol_scale, ol_name, ol_desc};
+static void ol_global(void *d, struct wl_registry *r, uint32_t id, const char *iface, uint32_t ver) {
+    OutList *l = d;
+    if (strcmp(iface, wl_output_interface.name) || l->n >= 16 || ver < 4) return;
+    struct wl_output *o = wl_registry_bind(r, id, &wl_output_interface, 4);
+    wl_output_set_user_data(o, (void *)(intptr_t)(l->n + 1));
+    l->n++;
+    wl_output_add_listener(o, &ol_lis, l);
+}
+static void ol_remove(void *d, struct wl_registry *r, uint32_t id) { (void)d; (void)r; (void)id; }
+static const struct wl_registry_listener ol_reg = {ol_global, ol_remove};
+
+static int list_outputs(const Config *c) {
+    struct wl_display *d = wl_display_connect(NULL);
+    if (!d) { fprintf(stderr, "mira: no Wayland display\n"); return 1; }
+    OutList l;
+    memset(&l, 0, sizeof l);
+    struct wl_registry *r = wl_display_get_registry(d);
+    wl_registry_add_listener(r, &ol_reg, &l);
+    wl_display_roundtrip(d);
+    wl_display_roundtrip(d);
+    for (int i = 0; i < l.n; i++)
+        printf("%s %-10s %5dx%-5d %s\n", !strcmp(l.name[i], c->output) ? "*" : " ", l.name[i], l.w[i], l.h[i], l.desc[i]);
+    wl_display_disconnect(d);
+    printf("\n* = mira's monitor (output in the config; empty = the smallest one). Move it: mira output NAME\n");
+    return 0;
+}
+
+/* sets [general] output = "NAME" in the config, keeping everything else */
+static int set_output(const char *name) {
+    const char *path = config_path();
+    if (access(path, F_OK) != 0) config_write_template(path);
+    FILE *f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "mira: cannot read %s\n", path); return 1; }
+    char *out = NULL;
+    size_t on = 0;
+    FILE *o = open_memstream(&out, &on);
+    char line[1024], section[64] = "";
+    bool done = false;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '[') {
+            if (!done && !strcmp(section, "general")) { fprintf(o, "output = \"%s\"\n\n", name); done = true; }
+            char *e = strchr(s, ']');
+            snprintf(section, sizeof section, "%.*s", e ? (int)(e - s - 1) : 0, s + 1);
+        }
+        if (!done && (!strcmp(section, "general") || !section[0]) && !strncmp(s, "output", 6) &&
+            (s[6] == ' ' || s[6] == '=' || s[6] == '\t')) {
+            fprintf(o, "output = \"%s\"\n", name);
+            done = true;
+            continue;
+        }
+        fputs(line, o);
+    }
+    if (!done) fprintf(o, "\n[general]\noutput = \"%s\"\n", name);
+    fclose(f);
+    fclose(o);
+    f = fopen(path, "w");
+    if (!f) { free(out); fprintf(stderr, "mira: cannot write %s\n", path); return 1; }
+    fwrite(out, 1, on, f);
+    fclose(f);
+    free(out);
+    printf("mira: output = \"%s\" in %s%s\n", name, path, running_pid() ? "; the running mira moves there in ~2 s" : "");
     return 0;
 }
 
 /* ---------- offline ---------- */
 
-static void sim(Engine *e, float secs) {
+static void sim_run(Engine *e, float secs) {
     int frames = (int)(secs * 30);
     for (int i = 0; i < frames; i++) {
         engine_step(e, i / 30.0, 1.0f / 30);
-        if (frames - i <= 90 || i % 2 == 0) engine_frame(e); /* feedback needs most frames */
+        engine_frame(e, 1.0f / 30);
     }
-    engine_frame(e);
 }
 
 static int offline_init(Engine *e, Config *cfg, int w, int h, float scale) {
@@ -373,47 +705,57 @@ static int offline_init(Engine *e, Config *cfg, int w, int h, float scale) {
     gfx_resize(&e->g, w, h, scale);
     fwm_fake(&e->f);
     snprintf(e->output, sizeof e->output, "%s", cfg->output);
+    for (int i = 0; i < MAX_KINDS; i++) e->taste[i] = 1;
     wall_sync(e, true);
     return 0;
+}
+
+static uint64_t parse_kind_or_seed(const char *a) {
+    for (int k = 0; k < gen_kind_count(); k++)
+        if (!strcmp(a, gen_kind_name(k))) return gen_seed(k, rnd64());
+    return strtoull(a, NULL, 0);
 }
 
 static int run_shot(Config *cfg, uint64_t seed, float secs, const char *out, int w, int h) {
     Engine *e = calloc(1, sizeof *e);
     if (offline_init(e, cfg, w, h, cfg->scale) != 0) return 1;
     engine_seed(e, seed);
-    if (load_scene(e, 0, seed, &e->info_cur, &e->seed_cur) != 0) return 1;
-    sim(e, secs);
+    if (load_scene(e, 0, seed) != 0) return 1;
+    sim_run(e, secs);
     uint8_t *px = malloc((size_t)w * h * 4);
     gfx_read(&e->g, px);
     png_write_rgba(out, px, w, h, 1);
-    printf("0x%016llx  %s  -> %s\n", (unsigned long long)e->seed_cur, e->info_cur.desc, out);
+    printf("0x%016llx  %s  -> %s\n", (unsigned long long)e->seed[0], e->desc[0], out);
     return 0;
 }
 
-static int run_sheet(Config *cfg, int n, uint64_t start, const char *out, float secs) {
+static int run_sheet(Config *cfg, int n, uint64_t start, const char *out, float secs, const char *only) {
     int cols = n <= 4 ? n : (n <= 9 ? 3 : 4);
     int rows = (n + cols - 1) / cols;
     int cw = 456, ch = 256, gap = 4;
     int W = cols * cw + (cols - 1) * gap, H = rows * ch + (rows - 1) * gap;
     uint8_t *sheet = calloc((size_t)W * H, 4);
     uint8_t *px = malloc((size_t)cw * ch * 4);
+    Engine *e = calloc(1, sizeof *e);
+    if (offline_init(e, cfg, cw, ch, 1.0f) != 0) return 1;
     rng_s = start;
     for (int i = 0; i < n; i++) {
-        uint64_t seed = gen_make_seed(i == 0 ? start : rnd64(), cfg->wallpaper);
+        uint64_t seed = only ? parse_kind_or_seed(only) : next_seed(e);
         uint64_t keep = rng_s;
-        Engine *e = calloc(1, sizeof *e);
-        if (offline_init(e, cfg, cw, ch, 1.0f) != 0) return 1;
+        gfx_resize(&e->g, cw, ch, 1.0f);   /* fresh feedback for each cell */
+        sim_destroy(e->sim[0]);
+        e->sim[0] = NULL;
+        e->trans = false;
         engine_seed(e, seed);
-        if (load_scene(e, 0, seed, &e->info_cur, &e->seed_cur) != 0) { free(e); continue; }
-        sim(e, secs);
-        gfx_read(&e->g, px);
-        int cx = (i % cols) * (cw + gap), cy = (i / cols) * (ch + gap);
-        for (int y = 0; y < ch; y++)
-            memcpy(sheet + ((size_t)(cy + y) * W + cx) * 4, px + (size_t)(ch - 1 - y) * cw * 4, (size_t)cw * 4);
-        printf("%2d  0x%016llx  %s\n", i, (unsigned long long)e->seed_cur, e->info_cur.desc);
-        eglMakeCurrent(e->g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        eglDestroyContext(e->g.dpy, e->g.ctx);
-        free(e);
+        e->t = e->clock = 0;
+        if (load_scene(e, 0, seed) == 0) {
+            sim_run(e, secs);
+            gfx_read(&e->g, px);
+            int cx = (i % cols) * (cw + gap), cy = (i / cols) * (ch + gap);
+            for (int y = 0; y < ch; y++)
+                memcpy(sheet + ((size_t)(cy + y) * W + cx) * 4, px + (size_t)(ch - 1 - y) * cw * 4, (size_t)cw * 4);
+            printf("%2d  0x%016llx  %s\n", i, (unsigned long long)e->seed[0], e->desc[0]);
+        }
         rng_s = keep;
     }
     for (size_t i = 0; i < (size_t)W * H; i++) sheet[i * 4 + 3] = 255;
@@ -426,41 +768,102 @@ static int run_check(Config *cfg, int n, uint64_t start) {
     Engine *e = calloc(1, sizeof *e);
     if (offline_init(e, cfg, 64, 64, 1.0f) != 0) return 1;
     rng_s = start;
-    int bad = 0;
+    int bad = 0, done = 0;
     char err[8192];
-    int fam_count[32] = {0};
-    for (int i = 0; i < n; i++) {
-        uint64_t seed = gen_make_seed(rnd64(), 0.5f);
+    while (done < n) {
+        int kind = (int)(rnd64() % (uint64_t)gen_kind_count());
+        if (gen_is_sim(kind)) continue;
+        uint64_t seed = gen_seed(kind, rnd64());
         SceneInfo info;
-        char *src = gen_scene(gen_make_seed(seed, cfg->wallpaper), &info);
+        char *src = gen_scene(seed, &info);
         if (gfx_load(&e->g, 0, src, err, sizeof err) != 0) {
             bad++;
             printf("FAIL 0x%016llx  %s\n%s\n", (unsigned long long)seed, info.desc, err);
-            if (bad <= 2) printf("----\n%s\n----\n", src);
         }
-        (void)fam_count;
         free(src);
+        done++;
     }
-    printf("%d/%d compiled\n", n - bad, n);
+    for (int k = 0; k < gen_kind_count(); k++) {
+        if (!gen_is_sim(k)) continue;
+        char d[256];
+        Sim *s = sim_create(&e->g, sim_index(k), rnd64(), cfg, d, sizeof d);
+        if (!s) { bad++; printf("FAIL %s\n", gen_kind_name(k)); continue; }
+        FrameIn in;
+        memset(&in, 0, sizeof in);
+        in.bright = 1;
+        sim_frame(s, &e->g, 0, &in, 1.0f / 30);
+        sim_destroy(s);
+        printf("ok   %s: %s\n", gen_kind_name(k), d);
+    }
+    printf("%d shader scenes, %d failures\n", n, bad);
     return bad ? 1 : 0;
 }
 
+static void usage(void) {
+    printf("mira — living wallpaper for the second monitor\n\n"
+           "  mira                 run\n"
+           "  mira next            new scene (skipping one quickly tells mira you did not like it)\n"
+           "  mira fav             like the current scene: saved, shown again, bred from\n"
+           "  mira show SEED|KIND  crossfade to a seed or a kind (mira show ice)\n"
+           "  mira now             what is on screen\n"
+           "  mira outputs         list monitors\n"
+           "  mira output NAME     move mira to that monitor\n"
+           "  mira config [--force]  write the commented config with every setting\n"
+           "  mira kinds           every kind of scene, its weight and what mira learnt you like\n"
+           "  mira shot [SEED|KIND] [-t SEC] [-o FILE] [-s WxH]   render offscreen to PNG\n"
+           "  mira sheet [N] [SEED] [FILE] [KIND]                 contact sheet\n"
+           "  mira check [N]       compile N scenes and run every simulation\n\n"
+           "config: %s\n", config_path());
+}
+
 int main(int argc, char **argv) {
+    g_argv = argv;
     Config cfg;
     config_defaults(&cfg);
     config_load(&cfg);
+    rng_s = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 20);
     const char *cmd = argc > 1 ? argv[1] : "run";
 
     if (!strcmp(cmd, "run")) return run_live(&cfg);
+    if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) { usage(); return 0; }
     if (!strcmp(cmd, "next")) return send_sig(SIGUSR1);
     if (!strcmp(cmd, "fav")) return send_sig(SIGUSR2);
     if (!strcmp(cmd, "show")) {
-        if (argc < 3) { fprintf(stderr, "usage: mira show SEED\n"); return 2; }
+        if (argc < 3) { fprintf(stderr, "usage: mira show SEED|KIND\n"); return 2; }
         char path[512];
         runtime_path(path, sizeof path, "show");
         FILE *f = fopen(path, "w");
-        if (f) { fprintf(f, "%s\n", argv[2]); fclose(f); }
+        if (f) { fprintf(f, "0x%016llx\n", (unsigned long long)parse_kind_or_seed(argv[2])); fclose(f); }
         return send_sig(SIGUSR1);
+    }
+    if (!strcmp(cmd, "now")) {
+        char path[512], line[512];
+        runtime_path(path, sizeof path, "current");
+        FILE *f = fopen(path, "r");
+        if (!f || !fgets(line, sizeof line, f)) { fprintf(stderr, "mira: not running\n"); return 1; }
+        fputs(line, stdout);
+        fclose(f);
+        return 0;
+    }
+    if (!strcmp(cmd, "outputs")) return list_outputs(&cfg);
+    if (!strcmp(cmd, "output")) return argc < 3 ? list_outputs(&cfg) : set_output(argv[2]);
+    if (!strcmp(cmd, "config")) {
+        const char *path = config_path();
+        if (!(argc > 2 && !strcmp(argv[2], "--force")) && access(path, F_OK) == 0) {
+            printf("mira: %s exists; `mira config --force` replaces it with the defaults\n", path);
+            return 0;
+        }
+        if (config_write_template(path) != 0) { fprintf(stderr, "mira: cannot write %s\n", path); return 1; }
+        printf("mira: wrote %s\n", path);
+        return 0;
+    }
+    if (!strcmp(cmd, "kinds")) {
+        float t[MAX_KINDS];
+        taste_load(t);
+        const char *cats[] = {"abstract", "wallpaper", "simulation"};
+        for (int k = 0; k < gen_kind_count(); k++)
+            printf("%-13s %-10s weight %.2f  taste %.2f\n", gen_kind_name(k), cats[gen_kind_cat(k)], cfg.family[k], t[k]);
+        return 0;
     }
     if (!strcmp(cmd, "shot")) {
         uint64_t seed = 0;
@@ -471,24 +874,25 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "-t") && i + 1 < argc) secs = strtof(argv[++i], NULL);
             else if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
             else if (!strcmp(argv[i], "-s") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &w, &h);
-            else seed = strtoull(argv[i], NULL, 0);
+            else seed = parse_kind_or_seed(argv[i]);
         }
-        if (!seed) { rng_s = (uint64_t)time(NULL); seed = gen_make_seed(rnd64(), cfg.wallpaper); }
+        if (!seed) seed = gen_seed((int)(rnd64() % (uint64_t)gen_kind_count()), rnd64());
         return run_shot(&cfg, seed, secs, out, w, h);
     }
     if (!strcmp(cmd, "sheet")) {
         int n = argc > 2 ? atoi(argv[2]) : 12;
         uint64_t s = argc > 3 ? strtoull(argv[3], NULL, 0) : (uint64_t)time(NULL);
         const char *out = argc > 4 ? argv[4] : "mira-sheet.png";
+        const char *only = argc > 5 ? argv[5] : NULL;
         if (n < 1) n = 1;
         if (n > 32) n = 32;
-        return run_sheet(&cfg, n, s, out, 6);
+        return run_sheet(&cfg, n, s, out, 6, only);
     }
     if (!strcmp(cmd, "check")) {
-        int n = argc > 2 ? atoi(argv[2]) : 200;
+        int n = argc > 2 ? atoi(argv[2]) : 300;
         uint64_t s = argc > 3 ? strtoull(argv[3], NULL, 0) : 1;
         return run_check(&cfg, n, s);
     }
-    fprintf(stderr, "usage: mira [run|next|show SEED|fav|shot|sheet|check]\n");
+    usage();
     return 2;
 }

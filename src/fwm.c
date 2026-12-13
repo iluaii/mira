@@ -146,7 +146,7 @@ static void refresh(Fwm *f) {
     char *s = run("fwmctl state 2>/dev/null", &n);
     if (!s) return;
     const char *e = s + n;
-    double cam = 0, W = 1920, H = 1080;
+    double cam = 0, W = 1920, H = 1080, own_x = 0, mir_x = -1;
     int desk = -1;
     const char *outs = find_key(s, e, "outputs");
     if (outs && *outs == '[') {
@@ -159,7 +159,11 @@ static void refresh(Fwm *f) {
             char name[64] = "";
             get_str(p, be, "name", name, sizeof name);
             bool want = f->mirror[0] ? !strcmp(name, f->mirror) : strcmp(name, f->output) != 0;
+            double ox = 0;
+            get_num(p, be, "x", &ox);
+            if (!strcmp(name, f->output)) own_x = ox;
             if (want && desk < 0) {
+                mir_x = ox;
                 double d = -1;
                 get_num(p, be, "desktop", &d);
                 get_num(p, be, "camera_x", &cam);
@@ -171,6 +175,7 @@ static void refresh(Fwm *f) {
         }
     }
     if (desk < 0) { double d = 0; get_num(s, e, "desktop", &d); desk = (int)d; }
+    if (mir_x >= 0) f->side = mir_x < own_x ? -1.0f : 1.0f;
     /* modes array: is the mirrored desktop physics? */
     f->physics = false;
     const char *modes = find_key(s, e, "modes");
@@ -302,6 +307,7 @@ void fwm_init(Fwm *f, const char *output, const char *mirror, double now) {
     snprintf(f->mirror, sizeof f->mirror, "%s", mirror ? mirror : "");
     f->fd = -1;
     f->desktop = -1;
+    f->side = -1;
     f->last_event = now;
     /* neutral dusk palette until fwm answers */
     float def[4][3] = {{.05f, .04f, .07f}, {.30f, .22f, .35f}, {.93f, .55f, .30f}, {.95f, .93f, .90f}};
@@ -387,6 +393,7 @@ int fwm_pack(Fwm *f, float win[MAX_WIN][4], float wini[MAX_WIN][4]) {
 void fwm_fake(Fwm *f) {
     memset(f, 0, sizeof *f);
     f->fd = -1;
+    f->side = -1;
     float def[4][3] = {{.05f, .04f, .07f}, {.30f, .22f, .35f}, {.93f, .55f, .30f}, {.95f, .93f, .90f}};
     memcpy(f->pal, def, sizeof def);
     memcpy(f->tpal, def, sizeof def);

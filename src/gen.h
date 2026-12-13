@@ -8,13 +8,27 @@ typedef struct {
     char desc[256];   /* human-readable: family, ops, colour mode */
 } SceneInfo;
 
-/* Builds the fragment shader for a scene. Returns malloc'd GLSL ES 3.00. */
-/* The top bit of the seed says whether the scene is built on the wallpaper,
- * so a seed means the same picture whatever the config says. */
-#define GEN_WALL_BIT (1ULL << 63)
+/*
+ * A seed is a genome of four 16-bit genes:
+ *   [63:58] kind  [57:48] variant  — what the scene is and its shape
+ *   [47:32] bending                — the chain of space operations
+ *   [31:16] colour
+ *   [15:0]  behaviour              — feedback, how windows act
+ * so the same seed is always the same scene, and two seeds can be crossed.
+ */
+enum { GEN_CAT_ABSTRACT, GEN_CAT_WALL, GEN_CAT_SIM };
+
+int gen_kind_count(void);
+const char *gen_kind_name(int kind);
+int gen_kind_cat(int kind);
+int gen_is_sim(int kind);
+int gen_seed_kind(uint64_t seed);
+uint64_t gen_seed(int kind, uint64_t bits);
+/* child of two seeds, usually with one gene mutated */
+uint64_t gen_breed(uint64_t a, uint64_t b, uint64_t rnd);
+
+/* Fragment shader for a shader kind (NULL for simulations). malloc'd GLSL ES 3.00. */
 char *gen_scene(uint64_t seed, SceneInfo *info);
-/* A fresh seed from 64 random bits: wall bit set with probability wallw. */
-uint64_t gen_make_seed(uint64_t bits, float wallw);
 
 /* Fixed shaders. */
 extern const char *gen_vertex_src;

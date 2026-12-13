@@ -95,6 +95,8 @@ const char *gen_blit_src =
     "uniform sampler2D uTex;\n"
     "uniform vec2 uRes;\n"
     "uniform float uOpacity,uT;\n"
+    "uniform float uBright,uTint,uSpark,uFlash;\n"
+    "uniform vec3 uAmbCol;\n"
     NOISE_LIB
     "void main(){\n"
     " vec2 uv=gl_FragCoord.xy/uRes;\n"
@@ -103,6 +105,12 @@ const char *gen_blit_src =
     " vec3 c=(texture(uTex,uv+vec2(-d.x,-d.y)).rgb+texture(uTex,uv+vec2(d.x,-d.y)).rgb\n"
     "        +texture(uTex,uv+vec2(-d.x,d.y)).rgb+texture(uTex,uv+d).rgb)*.25;\n"
     " c=max(c,0.);\n"
+    /* ambilight: lean the whole picture towards the mirrored monitor's colour */
+    " float l=dot(c,vec3(.299,.587,.114));float al=max(dot(uAmbCol,vec3(.299,.587,.114)),.03);\n"
+    " c=mix(c,l*uAmbCol/al,clamp(uTint,0.,1.)*.75);\n"
+    " c*=uBright*(1.+uFlash*.35);\n"
+    " vec2 sg=floor(gl_FragCoord.xy*.5);\n"
+    " c+=pow(h21(sg+floor(uT*24.)*17.),90.)*uSpark*2.5*(.3+l);\n"
     /* soft shoulder instead of a hard clip so highlights roll off */
     " c=mix(c,1.-exp(-c*1.4)*.97,smoothstep(.6,1.6,c));\n"
     " vec2 q=(uv-.5)*vec2(1.,.85);\n"
@@ -128,6 +136,11 @@ static const char *prelude =
     "uniform vec3 uPal[4];\n"
     "uniform sampler2D uPrev;\n"
     "uniform sampler2D uWall;\n"
+    "uniform sampler2D uAmb;\n"
+    "uniform vec4 uAudio;\n"   /* bass, mid, treble, level */
+    "uniform float uBeat,uAmbW,uAmbOn,uSide;\n"
+    "uniform vec4 uMouse;\n"   /* x, y in p space, click pulse, presence */
+    "uniform vec4 uReact;\n"   /* bass, treble, cursor, windows */
     "#define P(i) uP[(i)>>2][(i)&3]\n"
     "const float PI=3.14159265,TAU=6.2831853;\n"
     "float ASP;\n"
@@ -146,8 +159,12 @@ static const char *prelude =
     "vec2 ws(int i){return vec2(uWin[i].z*ASP,uWin[i].w);}\n"
     /* the wallpaper, addressed in the same centred space as p; mirrored repeat outside */
     "vec2 wuv(vec2 p){return vec2(p.x/ASP*.5+.5,.5-p.y*.5);}\n"
-    "vec3 wall(vec2 p){return texture(uWall,wuv(p)).rgb;}\n"
-    "vec3 wallb(vec2 p,float l){return textureLod(uWall,wuv(p),l).rgb;}\n"
+    /* while the mirrored monitor plays something, wall() can be that picture instead */
+    "vec3 wall(vec2 p){vec2 u=wuv(p);vec3 a=texture(uWall,u).rgb;"
+    "if(uAmbW>.001)a=mix(a,textureLod(uAmb,u,.5).rgb,uAmbW);return a;}\n"
+    "vec3 wallb(vec2 p,float l){vec2 u=wuv(p);vec3 a=textureLod(uWall,u,l).rgb;"
+    "if(uAmbW>.001)a=mix(a,textureLod(uAmb,u,max(l-2.,0.)).rgb,uAmbW);return a;}\n"
+    "vec3 amb(vec2 u,float l){return uAmbOn>.5?textureLod(uAmb,u,l).rgb:textureLod(uWall,u,l+2.).rgb;}\n"
     "float luma(vec3 c){return dot(c,vec3(.299,.587,.114));}\n"
     "float ridge(vec2 p){float v=0.,a=.5;mat2 m=mat2(1.6,1.2,-1.2,1.6);"
     "for(int i=0;i<5;i++){v+=a*(1.-abs(vnoise(p)*2.-1.));p=m*p;a*=.5;}return v;}\n";
@@ -159,16 +176,19 @@ enum {
     F_ROSE, F_TRUCHET, F_EXPR, F_RIBBONS, F_TUNNEL, F_BLOBS, F_INK,
     F_CORAL, F_STARS,
     /* families that work on the wallpaper itself; they return a colour, not a field */
-    F_GLASS, F_ICE, F_HOLE, F_MELT, F_KALEI, F_MOSAIC, F_SHATTER, F_CHROMA, F_PLANET,
+    F_GLASS, F_ICE, F_HOLE, F_MELT, F_KALEI, F_MOSAIC, F_SHATTER, F_CHROMA, F_PLANET, F_SPILL,
     F_COUNT
 };
+/* simulations are kinds too, after the shader families */
+enum { K_SLIME = F_COUNT, K_REACTION, K_FLUID, K_COUNT };
 #define F_ABSTRACT F_GLASS
 static const char *family_names[F_COUNT] = {
     "warp", "voronoi", "julia", "kifs", "waves", "gyroid", "repeat",
     "rose", "truchet", "expr", "ribbons", "tunnel", "blobs", "ink",
     "coral", "stars",
-    "glass", "ice", "blackhole", "melt", "kaleido-wall", "mosaic", "shatter", "chroma", "planet"
+    "glass", "ice", "blackhole", "melt", "kaleido-wall", "mosaic", "shatter", "chroma", "planet", "spill"
 };
+static const char *sim_names[3] = {"slime", "reaction", "fluid"};
 
 static int iswall(int f) { return f >= F_GLASS; }
 static int is3d(int f) { return f == F_GYROID || f == F_REPEAT || f == F_PLANET; }
@@ -452,7 +472,7 @@ static void emit_family(Sb *b, Rng *r, int fam) {
         sbf(b,
             ";\n for(int i=0;i<12;i++){if(i>=uNWin)break;float d=length(p-wc(i));"
             "h+=sin(d*%.4f-t*5.)*exp(-d*2.5)*uWinI[i].x*(.25+uWinI[i].w*1.2+uWinI[i].y*.3)*.12;}\n"
-            " return h*mix(.6,1.4,P(%d));}\n"
+            " return h*mix(.6,1.4,P(%d))*(1.+uAudio.x*uReact.x*.8);}\n"
             "vec3 base(vec2 p){vec2 e=vec2(.003,0.);float h=hgt(p);\n"
             " vec2 g=vec2(hgt(p+e.xy)-h,hgt(p+e.yx)-h)/e.x;\n"
             " float rf=%.4f;float ca=%.4f;\n"
@@ -484,7 +504,7 @@ static void emit_family(Sb *b, Rng *r, int fam) {
             " vec3 frost=wallb(p+off*.5,%.1f)*.75+vec3(.78,.88,1.)*.32;\n"
             " vec3 c=mix(clear,frost,fm*%.4f);\n"
             " c=c*vec3(.86,.94,1.06)+vec3(.015,.03,.06);\n"
-            " c+=vec3(.75,.9,1.)*exp(-edge*%.4f)*mix(.25,.7,P(%d));\n"
+            " c+=vec3(.75,.9,1.)*exp(-edge*%.4f)*mix(.25,.7,P(%d))*(1.+(uAudio.x+uBeat)*uReact.x);\n"
             " vec3 nn=normalize(vec3(tilt*1.4,1.));float sp=pow(max(dot(nn,normalize(vec3(.5,.6,.8))),0.),40.);\n"
             " c+=sp*.35;\n"
             " vec2 gq=p*%.4f;vec2 gi=floor(gq);float gs=h21(gi);\n"
@@ -517,7 +537,7 @@ static void emit_family(Sb *b, Rng *r, int fam) {
             "bend-=d*.004*uWinI[i].x*(1.+uWinI[i].y*2.+uWinI[i].w*3.)/r2;}\n"
             " vec3 c=wall(p+bend)*sh;\n"
             " vec3 hot=mix(vec3(1.,.45,.15),vec3(1.,.9,.75),clamp(disk,0.,1.));\n"
-            " c=c*(1.-clamp(disk*%.4f,0.,.85))+hot*disk*%.4f*1.4+vec3(1.,.9,.8)*ring*%.4f*sh;\n"
+            " c=c*(1.-clamp(disk*%.4f,0.,.85))+hot*disk*%.4f*(1.4+uBeat*uReact.x)+vec3(1.,.9,.8)*ring*%.4f*sh;\n"
             " return c;}\n",
             rr(r, 0.4f, 0.9f), rr(r, 0.05f, 0.08f), rr(r, 0.1f, 0.16f), k, n, n,
             rr(r, 30, 60), tilt, rr(r, 3, 6), rr(r, 0.4f, 0.8f), rr(r, 0.6f, 1.0f), rr(r, 0.3f, 0.6f));
@@ -605,6 +625,24 @@ static void emit_family(Sb *b, Rng *r, int fam) {
             " return col;}\n",
             rr(r, 0.4f, 0.9f), rr(r, 0.45f, 0.6f), rr(r, 0.65f, 0.85f), k, rr(r, -0.4f, 0.4f), rr(r, -0.1f, 0.1f),
             rr(r, 4, 6), rr(r, 6, 14), rr(r, 0.5f, 1.0f), rr(r, -0.4f, 0.4f));
+        break;
+    }
+    case F_SPILL: {
+        /* the mirrored monitor's light spilling over the bezel and fading across this one */
+        sbf(b,
+            "vec3 base(vec2 p){float t=uT*%.4f;vec2 u=wuv(p);\n"
+            " float e=uSide<0.?u.x:1.-u.x;\n"
+            " vec3 acc=vec3(0.);float ws=0.;\n"
+            " for(int i=0;i<8;i++){float fi=float(i)/8.;float d=e*(.25+fi*%.4f);\n"
+            "  float wob=(fbm(vec2(u.y*3.+fi,t*.2+fi*2.))-.5)*e*%.4f;\n"
+            "  vec2 su=vec2(uSide<0.?1.-d:d,.5+(u.y-.5)*(1.+e*%.4f*fi)+wob);\n"
+            "  float w=1.-fi*.6;acc+=amb(su,1.5+e*%.4f+fi*1.5)*w;ws+=w;}\n"
+            " vec3 c=acc/ws;\n"
+            " float fall=mix(1.25,%.4f,pow(e,.7));\n"
+            " float rays=.65+.35*fbm(vec2(u.y*%.4f+sin(t*.1)*2.,t*.12));\n"
+            " return c*fall*rays*(1.+uAudio.w*.4);}\n",
+            rr(r, 0.2f, 0.6f), rr(r, 0.8f, 1.6f), rr(r, 0.2f, 0.5f), rr(r, 0.2f, 0.8f), rr(r, 4, 7),
+            rr(r, 0.15f, 0.45f), rr(r, 4, 12));
         break;
     }
     case F_STARS:
@@ -758,65 +796,95 @@ static void emit_grade(Sb *b, Rng *r, char *desc, size_t dn) {
     snprintf(desc, dn, tint > 0 ? "graded+tint" : "graded");
 }
 
-/* ---------- assembly ---------- */
+/* ---------- kinds and genomes ---------- */
 
-uint64_t gen_make_seed(uint64_t bits, float wallw) {
-    float u = (float)((bits >> 8) & 0xFFFFFF) / 16777216.0f;
-    return u < wallw ? (bits | GEN_WALL_BIT) : (bits & ~GEN_WALL_BIT);
+int gen_kind_count(void) { return K_COUNT; }
+const char *gen_kind_name(int k) { return k < F_COUNT ? family_names[k] : sim_names[k - F_COUNT]; }
+int gen_kind_cat(int k) { return k >= F_COUNT ? GEN_CAT_SIM : (iswall(k) ? GEN_CAT_WALL : GEN_CAT_ABSTRACT); }
+int gen_is_sim(int k) { return k >= F_COUNT; }
+int gen_seed_kind(uint64_t s) { return (int)((s >> 58) % K_COUNT); }
+uint64_t gen_seed(int kind, uint64_t bits) { return ((uint64_t)kind << 58) | (bits & ((1ULL << 58) - 1)); }
+
+uint64_t gen_breed(uint64_t a, uint64_t b, uint64_t rnd) {
+    static const uint64_t gene[4] = {0xFFFF000000000000ULL, 0x0000FFFF00000000ULL, 0x00000000FFFF0000ULL,
+                                     0x000000000000FFFFULL};
+    uint64_t c = 0;
+    for (int i = 0; i < 4; i++) c |= (((rnd >> i) & 1) ? a : b) & gene[i];
+    /* most children mutate one gene; the kind itself never mutates, only its variant */
+    if (((rnd >> 8) & 3) != 0) {
+        int g = (int)((rnd >> 12) % 4);
+        uint64_t nb = (rnd ^ 0xA0761D6478BD642FULL) * 0x9E3779B97F4A7C15ULL;
+        uint64_t m = g == 0 ? 0x03FF000000000000ULL : gene[g];
+        c = (c & ~m) | (nb & m);
+    }
+    return c;
 }
 
+static Rng stream(uint64_t gene, uint64_t salt) {
+    Rng r = {gene * 0x2545F4914F6CDD1DULL + salt * 0x9E3779B97F4A7C15ULL + 0x1234567ULL};
+    for (int i = 0; i < 3; i++) rnext(&r);
+    return r;
+}
+
+/* ---------- assembly ---------- */
+
 char *gen_scene(uint64_t seed, SceneInfo *info) {
-    int wallscene = (seed & GEN_WALL_BIT) != 0;
-    Rng r = {seed * 0x2545F4914F6CDD1DULL + 0x1234567ULL};
-    for (int i = 0; i < 4; i++) rnext(&r);
-    pk = (int)(rnext(&r) & 15);
+    int fam = gen_seed_kind(seed);
+    if (fam >= F_COUNT) return NULL;
+    /* four independent genes, so two scenes can be crossed: shape, bending, colour, behaviour */
+    Rng ra = stream(((uint64_t)fam << 10) | ((seed >> 48) & 0x3FF), 1);
+    Rng rb = stream((seed >> 32) & 0xFFFF, 2);
+    Rng rc = stream((seed >> 16) & 0xFFFF, 3);
+    Rng rd = stream(seed & 0xFFFF, 4);
+    pk = (int)(rnext(&ra) & 15);
     Sb b = {0};
     sbf(&b, "%s", prelude);
 
-    rf(&r);
-    int fam = wallscene ? ri(&r, F_GLASS, F_COUNT - 1) : ri(&r, 0, F_ABSTRACT - 1);
-    emit_family(&b, &r, fam);
+    emit_family(&b, &ra, fam);
 
     char cdesc[64];
-    if (iswall(fam)) emit_grade(&b, &r, cdesc, sizeof cdesc);
-    else emit_color(&b, &r, fam, 1.0f, cdesc, sizeof cdesc);
+    if (iswall(fam)) emit_grade(&b, &rc, cdesc, sizeof cdesc);
+    else emit_color(&b, &rc, fam, 1.0f, cdesc, sizeof cdesc);
 
     /* how windows bend the picture: swirl, lens, ripple or a pinch */
-    int wk = ri(&r, 0, 3);
+    int wk = ri(&rd, 0, 3);
     float amt = fam == F_PLANET ? 0.15f : is3d(fam) ? 0.5f : (iswall(fam) ? 0.6f : 1.0f);
     const char *wnames[] = {"swirl", "lens", "ripple", "pinch"};
     sbf(&b,
         "vec2 winWarp(vec2 p){\n"
         " for(int i=0;i<12;i++){if(i>=uNWin)break;vec2 c=wc(i);vec2 s=ws(i);vec4 I=uWinI[i];\n"
         "  vec2 d=p-c;float R=max(s.x,s.y)*.55+.1;\n"
-        "  float f=exp(-dot(d,d)/(R*R))*I.x*(.45+I.y*.6+I.w*1.6);\n");
+        "  float f=exp(-dot(d,d)/(R*R))*I.x*(.45+I.y*.6+I.w*1.6)*uReact.w;\n");
     if (wk == 0)
-        sbf(&b, "  p=c+rot(f*%.4f*(I.z>.5?1.:-1.))*d;}\n", rr(&r, 0.4f, 1.6f) * amt);
+        sbf(&b, "  p=c+rot(f*%.4f*(I.z>.5?1.:-1.))*d;}\n", rr(&rd, 0.4f, 1.6f) * amt);
     else if (wk == 1)
-        sbf(&b, "  p=c+d*(1.-f*%.4f);}\n", rr(&r, 0.2f, 0.5f) * amt);
+        sbf(&b, "  p=c+d*(1.-f*%.4f);}\n", rr(&rd, 0.2f, 0.5f) * amt);
     else if (wk == 2)
         sbf(&b, "  p+=d/(length(d)+1e-3)*sin(length(d)*%.4f-uT*%.4f)*f*%.4f;}\n",
-            rr(&r, 12, 30), rr(&r, 2, 4), rr(&r, 0.03f, 0.08f) * amt);
+            rr(&rd, 12, 30), rr(&rd, 2, 4), rr(&rd, 0.03f, 0.08f) * amt);
     else
-        sbf(&b, "  p=c+d*(1.+f*%.4f);p=c+rot(f*%.4f)*(p-c);}\n", rr(&r, 0.3f, 0.7f) * amt, rr(&r, -0.4f, 0.4f) * amt);
-    sbf(&b, " return p;}\n");
+        sbf(&b, "  p=c+d*(1.+f*%.4f);p=c+rot(f*%.4f)*(p-c);}\n", rr(&rd, 0.3f, 0.7f) * amt, rr(&rd, -0.4f, 0.4f) * amt);
+    /* the pointer is one more hand in the picture; a click twists harder */
+    sbf(&b, " if(uMouse.w>.001){vec2 d=p-uMouse.xy;float f=exp(-dot(d,d)*7.)*uMouse.w*uReact.z;"
+            "p=uMouse.xy+rot(f*(%.4f+uMouse.z*4.))*d*(1.-f*.3*uMouse.z);}\n"
+            " return p;}\n", rr(&rd, 0.6f, 1.4f) * (rf(&rd) < 0.5f ? 1 : -1) * (amt < 0.3f ? 0.3f : 1));
 
     /* ops */
     int nops;
-    float u = rf(&r);
+    float u = rf(&rb);
     if (is3d(fam)) nops = u < 0.45f ? 0 : (u < 0.85f ? 1 : 2);
     else nops = u < 0.2f ? 0 : (u < 0.6f ? 1 : (u < 0.9f ? 2 : 3));
     if ((fam == F_JULIA || fam == F_KIFS || isfine(fam)) && nops > 2) nops = 2;
     /* wallpaper families mostly speak for themselves; kaleido-wall is nothing but ops */
-    if (fam == F_KALEI) nops = ri(&r, 1, 3);
-    else if (fam == F_MELT) nops = rf(&r) < 0.4f ? 1 : 0;
-    else if (fam == F_PLANET) nops = 0;
-    else if (iswall(fam)) nops = rf(&r) < 0.2f ? 1 : 0;
+    if (fam == F_KALEI) nops = ri(&rb, 1, 3);
+    else if (fam == F_MELT) nops = rf(&rb) < 0.4f ? 1 : 0;
+    else if (fam == F_PLANET || fam == F_SPILL) nops = 0;
+    else if (iswall(fam)) nops = rf(&rb) < 0.2f ? 1 : 0;
     int ops[3];
     for (int i = 0; i < nops; i++) {
         int o;
         for (;;) {
-            o = ri(&r, 0, O_COUNT - 1);
+            o = ri(&rb, 0, O_COUNT - 1);
             int dup = 0;
             for (int j = 0; j < i; j++) if (ops[j] == o) dup = 1;
             if (dup) continue;
@@ -834,49 +902,51 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
         ops[i] = o;
     }
 
-    float zoom = is3d(fam) ? rr(&r, 0.8f, 1.2f) : (iswall(fam) && fam != F_KALEI ? 1.0f : rr(&r, 0.7f, 1.5f));
+    float zoom = is3d(fam) ? rr(&rb, 0.8f, 1.2f) : (iswall(fam) && fam != F_KALEI ? 1.0f : rr(&rb, 0.7f, 1.5f));
     sbf(&b,
         "void main(){\n"
         " ASP=uRes.x/uRes.y;\n"
         " vec2 uv=gl_FragCoord.xy/uRes;\n"
         " vec2 p=(gl_FragCoord.xy*2.-uRes)/uRes.y;\n"
-        " p*=%.4f*(1.-uEnergy*.04);\n"
+        " p*=%.4f*(1.-uEnergy*.04-uBeat*uReact.x*.04);\n"
         " p=winWarp(p);\n",
         zoom);
     char odesc[96] = "";
     for (int i = 0; i < nops; i++) {
-        emit_op(&b, &r, ops[i]);
+        emit_op(&b, &rb, ops[i]);
         strncat(odesc, op_names[ops[i]], sizeof odesc - strlen(odesc) - 2);
         if (i + 1 < nops) strncat(odesc, "+", sizeof odesc - strlen(odesc) - 1);
     }
     sbf(&b, " vec3 f=base(p);vec3 col=colorize(f);\n");
     /* sometimes an abstract scene lets the (equally bent) wallpaper through its dark parts */
-    int wb = !iswall(fam) && rf(&r) < 0.3f;
+    int wb = !iswall(fam) && rf(&rc) < 0.3f;
     if (wb)
-        sbf(&b, " col=mix(wall(p)*%.3f,col,smoothstep(0.,%.3f,f.x));\n", rr(&r, 0.5f, 0.9f), rr(&r, 0.3f, 0.7f));
+        sbf(&b, " col=mix(wall(p)*%.3f,col,smoothstep(0.,%.3f,f.x));\n", rr(&rc, 0.5f, 0.9f), rr(&rc, 0.3f, 0.7f));
 
     /* feedback */
     int fbm = 0;
     float fb;
-    if (fam == F_INK) { fbm = 2; fb = rr(&r, 0.955f, 0.985f); }
-    else if (fam == F_MELT) { fbm = 0; fb = rr(&r, 0.92f, 0.975f); }
-    else if (iswall(fam)) { fbm = 0; fb = rf(&r) < 0.6f ? 0 : rr(&r, 0.05f, 0.3f); }
-    else if (is3d(fam)) { fbm = rf(&r) < 0.3f ? 1 : 0; fb = rr(&r, 0.0f, 0.35f); }
-    else if (isfine(fam)) { fbm = 0; fb = rr(&r, 0, 0.45f); }
+    if (fam == F_INK) { fbm = 2; fb = rr(&rd, 0.955f, 0.985f); }
+    else if (fam == F_MELT) { fbm = 0; fb = rr(&rd, 0.92f, 0.975f); }
+    else if (fam == F_SPILL) { fbm = 0; fb = rr(&rd, 0.5f, 0.8f); }
+    else if (iswall(fam)) { fbm = 0; fb = rf(&rd) < 0.6f ? 0 : rr(&rd, 0.05f, 0.3f); }
+    else if (is3d(fam)) { fbm = rf(&rd) < 0.3f ? 1 : 0; fb = rr(&rd, 0.0f, 0.35f); }
+    else if (isfine(fam)) { fbm = 0; fb = rr(&rd, 0, 0.45f); }
     else {
-        float x = rf(&r);
-        if (x < 0.3f) { fbm = 0; fb = rr(&r, 0, 0.25f); }
-        else if (x < 0.75f) { fbm = 0; fb = rr(&r, 0.4f, 0.85f); }
-        else { fbm = 1; fb = rr(&r, 0.82f, 0.95f); }
+        float x = rf(&rd);
+        if (x < 0.3f) { fbm = 0; fb = rr(&rd, 0, 0.25f); }
+        else if (x < 0.75f) { fbm = 0; fb = rr(&rd, 0.4f, 0.85f); }
+        else { fbm = 1; fb = rr(&rd, 0.82f, 0.95f); }
     }
-    float fzoom = fbm == 2 ? rr(&r, 0.985f, 0.998f) : rr(&r, 0.985f, 1.01f);
+    float fzoom = fbm == 2 ? rr(&rd, 0.985f, 0.998f) : rr(&rd, 0.985f, 1.01f);
     sbf(&b,
         " vec2 q=uv-.5;q.x*=ASP;q=rot(%.5f)*q*%.5f;q+=%.5f*curl(q*%.4f+uT*.03);q.x/=ASP;q+=.5;\n"
         " vec3 pr=texture(uPrev,q).rgb;\n",
-        rr(&r, -0.006f, 0.006f), fzoom, (fbm == 2 || fam == F_MELT) ? rr(&r, 0.002f, 0.006f) : rr(&r, 0, 0.003f), rr(&r, 1.5f, 5));
+        rr(&rd, -0.006f, 0.006f), fzoom, (fbm == 2 || fam == F_MELT) ? rr(&rd, 0.002f, 0.006f) : rr(&rd, 0, 0.003f),
+        rr(&rd, 1.5f, 5));
     if (fbm == 0) sbf(&b, " col=mix(col,pr,%.4f);\n", fb);
     else if (fbm == 1) sbf(&b, " col=max(col,pr*%.4f);\n", fb);
-    else sbf(&b, " col=pr*%.4f+col*%.4f;\n", fb, rr(&r, 0.12f, 0.3f));
+    else sbf(&b, " col=pr*%.4f+col*%.4f;\n", fb, rr(&rd, 0.12f, 0.3f));
     sbf(&b, " col*=1.+uEnergy*.12;\n o=vec4(clamp(col,0.,4.),1.);\n}\n");
 
     if (info) {

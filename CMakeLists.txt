@@ -9,14 +9,14 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET
-  wayland-client wayland-egl egl glesv2 zlib)
+  wayland-client wayland-cursor wayland-egl egl glesv2 zlib libpulse-simple)
 
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 
 set(PROTO_OUT ${CMAKE_BINARY_DIR}/protocols)
 file(MAKE_DIRECTORY ${PROTO_OUT})
 set(PROTO_SRCS)
-foreach(name xdg-shell wlr-layer-shell-unstable-v1)
+foreach(name xdg-shell wlr-layer-shell-unstable-v1 ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1)
   set(xml ${CMAKE_SOURCE_DIR}/protocols/${name}.xml)
   add_custom_command(
     OUTPUT ${PROTO_OUT}/${name}-protocol.h ${PROTO_OUT}/${name}-protocol.c
@@ -27,10 +27,10 @@ foreach(name xdg-shell wlr-layer-shell-unstable-v1)
 endforeach()
 
 add_executable(mira
-  src/main.c src/wl.c src/gfx.c src/gen.c src/fwm.c src/config.c src/png.c src/wall.c
+  src/main.c src/wl.c src/gfx.c src/gen.c src/fwm.c src/config.c src/png.c src/wall.c src/audio.c src/sim.c
   ${PROTO_SRCS})
 target_include_directories(mira PRIVATE ${PROTO_OUT} src)
-target_link_libraries(mira PRIVATE PkgConfig::DEPS m)
+target_link_libraries(mira PRIVATE PkgConfig::DEPS m pthread)
 target_compile_options(mira PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 install(TARGETS mira RUNTIME DESTINATION bin)

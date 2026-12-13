@@ -26,6 +26,7 @@ typedef struct {
     bool desktop_changed;      /* consumed by main */
     bool kick;                 /* window opened/closed: jolt the parameters */
     bool physics;              /* mirrored desktop is in physics mode: poll faster */
+    float side;                /* -1: the mirrored monitor is to our left, +1: right */
     float pal[4][3];           /* dark, mid, accent, light */
     float tpal[4][3];
     Track tr[32];
