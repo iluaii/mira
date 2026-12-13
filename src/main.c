@@ -557,7 +557,16 @@ static volatile sig_atomic_t sig_next, sig_fav, sig_quit;
 static void on_sig(int s) {
     if (s == SIGUSR1) sig_next = 1;
     else if (s == SIGUSR2) sig_fav = 1;
-    else sig_quit = 1;
+    else sig_quit = s;
+}
+/* a crash leaves a line in the log instead of a silent dark monitor */
+static void on_crash(int s) {
+    const char *m = s == SIGSEGV ? "mira: crashed (segfault)\n" : s == SIGBUS ? "mira: crashed (bus error)\n"
+                  : s == SIGFPE  ? "mira: crashed (arithmetic)\n" : "mira: crashed (abort)\n";
+    ssize_t r = write(2, m, strlen(m));
+    (void)r;
+    signal(s, SIG_DFL);
+    raise(s);
 }
 
 static void apply_live(Engine *e, Wl *wl, const Config *old) {
@@ -577,6 +586,19 @@ static void apply_live(Engine *e, Wl *wl, const Config *old) {
 }
 
 static int run_live(Config *cfg) {
+    /* one mira at a time: a second would fight the first for the same monitor */
+    char pidfile0[512];
+    runtime_path(pidfile0, sizeof pidfile0, "pid");
+    FILE *pf = fopen(pidfile0, "r");
+    if (pf) {
+        int other = 0;
+        if (fscanf(pf, "%d", &other) != 1) other = 0;
+        fclose(pf);
+        if (other > 0 && other != getpid() && kill(other, 0) == 0) {
+            fprintf(stderr, "mira: already running (pid %d)\n", other);
+            return 1;
+        }
+    }
     Engine *e = calloc(1, sizeof *e);
     e->cfg = *cfg;
     e->live = true;
@@ -603,7 +625,7 @@ static int run_live(Config *cfg) {
     char pidfile[512], curfile[512];
     runtime_path(pidfile, sizeof pidfile, "pid");
     runtime_path(curfile, sizeof curfile, "current");
-    FILE *pf = fopen(pidfile, "w");
+    pf = fopen(pidfile, "w");
     if (pf) { fprintf(pf, "%d\n", getpid()); fclose(pf); }
 
     struct sigaction sa = {0};
@@ -613,6 +635,10 @@ static int run_live(Config *cfg) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGSEGV, on_crash);
+    signal(SIGBUS, on_crash);
+    signal(SIGFPE, on_crash);
+    signal(SIGABRT, on_crash);
 
     Guard guard;
     guard_init(&guard, &e->cfg, now);
@@ -620,6 +646,7 @@ static int run_live(Config *cfg) {
     int clicks_seen = 0;
     uint64_t shown = 0;
     bool reexec = false;
+    const char *why = NULL;
     while (!sig_quit && !wl.closed) {
         now = mono();
         if (sig_next) {
@@ -761,16 +788,22 @@ static int run_live(Config *cfg) {
         int timeout = wait <= 0 ? 0 : (int)(wait * 1000) + 1;
         int prc = poll(pfd, pfd[1].fd >= 0 ? 2 : 1, timeout);
         if (prc > 0 && (pfd[0].revents & POLLIN)) {
-            if (wl_display_read_events(wl.dpy) < 0) break;
+            if (wl_display_read_events(wl.dpy) < 0) { why = "lost the connection to the compositor"; break; }
         } else {
             wl_display_cancel_read(wl.dpy);
         }
-        if (pfd[0].revents & (POLLERR | POLLHUP)) break;
+        if (pfd[0].revents & (POLLERR | POLLHUP)) { why = "the compositor hung up"; break; }
         wl_display_dispatch_pending(wl.dpy);
         if (prc > 0 && pfd[1].fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP))) fwm_read(&e->f, mono());
     }
-    unlink(pidfile);
-    unlink(curfile);
+    if (!why) why = sig_quit == SIGTERM ? "got SIGTERM" : sig_quit == SIGINT ? "got SIGINT" : sig_quit == SIGHUP ? "got SIGHUP"
+                  : wl.closed ? "the monitor went away or the compositor closed the surface" : "asked to restart";
+    fprintf(stderr, "mira: exiting: %s\n", why);
+    /* only our own pid file: never pull it out from under another mira */
+    pf = fopen(pidfile, "r");
+    int owner = 0;
+    if (pf) { if (fscanf(pf, "%d", &owner) != 1) owner = 0; fclose(pf); }
+    if (owner == getpid()) { unlink(pidfile); unlink(curfile); }
     if (e->cfg.audio) audio_stop();
     music_stop();
     weather_stop();
@@ -908,6 +941,15 @@ static int offline_init(Engine *e, Config *cfg, int w, int h, float scale) {
 static uint64_t parse_kind_or_seed(const char *a) {
     for (int k = 0; k < gen_kind_count(); k++)
         if (!strcmp(a, gen_kind_name(k))) return gen_seed(k, rnd64());
+    /* a group: any kind of it, chosen at random */
+    static const char *cats[] = {"abstract", "wallpaper", "simulation", "space"};
+    for (int c = 0; c < 4; c++)
+        if (!strcmp(a, cats[c])) {
+            int pick = -1, n = 0;
+            for (int k = 0; k < gen_kind_count(); k++)
+                if (gen_kind_cat(k) == c && rnd64() % (uint64_t)++n == 0) pick = k;
+            if (pick >= 0) return gen_seed(pick, rnd64());
+        }
     return strtoull(a, NULL, 0);
 }
 
@@ -1038,7 +1080,7 @@ static void usage(void) {
            "  mira next            new scene (skipping one quickly tells mira you did not like it)\n"
            "  mira prev            back to the scene before\n"
            "  mira fav             like the current scene: saved, shown again, bred from\n"
-           "  mira show SEED|KIND  crossfade to a seed or a kind (mira show ice)\n"
+           "  mira show SEED|KIND  crossfade to a seed, a kind or a group (mira show ice, mira show space)\n"
            "  mira now             what is on screen\n"
            "  mira outputs         list monitors\n"
            "  mira output NAME     move mira to that monitor\n"
