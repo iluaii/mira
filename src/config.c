@@ -28,7 +28,7 @@ typedef struct {
 #define S(sec, k, field, d, doc) {sec, k, T_S, offsetof(Config, field), sizeof(((Config *)0)->field), d, doc}
 
 static const Opt opts[] = {
-    S("general", "output", output, "", "monitor mira lives on (see `fwmctl outputs`); empty = the smallest"),
+    S("general", "output", output, "", "monitor mira lives on (see `mira outputs`); empty = the smallest"),
     S("general", "mirror", mirror, "", "monitor whose windows, picture and life drive mira; empty = any other"),
     F("general", "fps", fps, "30", "frame cap"),
     F("general", "scale", scale, "2.0", "render resolution vs the monitor; 2 = supersampled and crisp, 1 = native, lower = cheaper"),
