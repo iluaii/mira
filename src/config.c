@@ -186,7 +186,7 @@ int config_write_template(const char *path) {
     if (!f) return -1;
     fprintf(f, "# mira — living wallpaper for the second monitor.\n"
                "# Saved changes apply within a couple of seconds; no restart needed\n"
-               "# (except output and scale, which need `pkill mira; mira &`).\n");
+               "# (output, mirror, scale and opacity restart mira on its own).\n");
     const char *sec = "";
     for (size_t i = 0; i < NOPTS; i++) {
         if (strcmp(sec, opts[i].section)) {
