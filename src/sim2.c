@@ -327,7 +327,7 @@ static int part_create(Sim2 *s, Gfx *g, const Config *cfg, char *desc, size_t dn
     if (!s->p_fade || !s->p_show) return -1;
 
     s->k = flock ? 1 + (int)(rf(&s->r) * 3) : 3 + (int)(rf(&s->r) * 4);
-    s->n = flock ? 1024 * (2 + (int)(rf(&s->r) * 3)) : 1024 * (2 + (int)(rf(&s->r) * 3));
+    s->n = flock ? 1024 * (2 + (int)(rf(&s->r) * 2)) : 1024 * (2 + (int)(rf(&s->r) * 3));
     pal_make(&s->r, s->pal, 8);
     for (int i = 0; i < s->k * s->k; i++) s->M[i] = rr(&s->r, -1, 1);
     s->rmax = rr(&s->r, 0.07f, 0.13f);
