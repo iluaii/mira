@@ -62,6 +62,8 @@ What drives it, each link with its own weight in `[react]`:
 - **taste** — `mira fav` is a like, skipping a scene within 30 s is a dislike;
   mira weights kinds accordingly and sometimes breeds two favourites (a seed
   is a genome: kind, shape, space bending, colour and behaviour genes).
+  `mira pfav` saves the current scene straight to them. `mira passive` keeps favourites without showing or breeding them
+  (`mira active` puts them back, `mira favs` lists both).
 
 Scenes crossfade every `busy_duration` seconds while you use the computer and
 every `duration` once you have been idle for `idle` seconds.

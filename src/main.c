@@ -104,6 +104,62 @@ static int load_favorites(uint64_t *seeds, int max) {
     return n;
 }
 
+/* Passive favourites are kept and can be shown by hand, but rotation never
+ * picks or breeds them: `favorites` is what mira uses, `favorites.passive`
+ * what it only remembers. Moving lines between them is all these do. */
+static int read_lines(const char *path, char lines[][512], int max) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int n = 0;
+    while (n < max && fgets(lines[n], 512, f))
+        if (strtoull(lines[n], NULL, 0)) n++;
+    fclose(f);
+    return n;
+}
+
+static int write_lines(const char *path, char lines[][512], int n, const char *mode) {
+    FILE *f = fopen(path, mode);
+    if (!f) { fprintf(stderr, "mira: cannot write %s\n", path); return -1; }
+    for (int i = 0; i < n; i++) {
+        fputs(lines[i], f);
+        if (!strchr(lines[i], '\n')) fputc('\n', f);
+    }
+    fclose(f);
+    return 0;
+}
+
+/* which: "all", a number from `mira favs`, or a seed */
+static int move_favs(bool to_passive, const char *which) {
+    static char from[256][512], keep[256][512], moved[256][512];
+    char pf[512], pt[512];
+    state_path(pf, sizeof pf, to_passive ? "favorites" : "favorites.passive");
+    state_path(pt, sizeof pt, to_passive ? "favorites.passive" : "favorites");
+    int n = read_lines(pf, from, 256), nk = 0, nm = 0;
+    uint64_t seed = which ? strtoull(which, NULL, 0) : 0;
+    bool all = !which || !strcmp(which, "all");
+    bool byidx = !all && which[0] != '0' && seed > 0 && seed <= (uint64_t)n;
+    for (int i = 0; i < n; i++) {
+        bool m = all || (byidx ? (uint64_t)(i + 1) == seed : strtoull(from[i], NULL, 0) == seed);
+        memcpy(m ? moved[nm++] : keep[nk++], from[i], 512);
+    }
+    if (!nm) { fprintf(stderr, "mira: nothing to move\n"); return 1; }
+    if (write_lines(pt, moved, nm, "a") || write_lines(pf, keep, nk, "w")) return 1;
+    printf("%d moved to %s favourites\n", nm, to_passive ? "passive" : "active");
+    return 0;
+}
+
+static void list_favs(void) {
+    static char l[256][512];
+    const char *files[] = {"favorites", "favorites.passive"}, *names[] = {"active", "passive"};
+    for (int k = 0; k < 2; k++) {
+        char p[512];
+        state_path(p, sizeof p, files[k]);
+        int n = read_lines(p, l, 256);
+        printf("%s (%d)%s\n", names[k], n, k ? ": kept, never picked or bred" : ": shown again and bred from");
+        for (int i = 0; i < n; i++) printf("  %2d  %s%s", i + 1, l[i], strchr(l[i], '\n') ? "" : "\n");
+    }
+}
+
 /* ---------- engine ---------- */
 
 typedef struct {
@@ -1082,6 +1138,10 @@ static void usage(void) {
            "  mira next            new scene (skipping one quickly tells mira you did not like it)\n"
            "  mira prev            back to the scene before\n"
            "  mira fav             like the current scene: saved, shown again, bred from\n"
+           "  mira pfav            a passive like: keep the scene, change nothing\n"
+           "  mira favs            list favourites, active and passive\n"
+           "  mira passive [N|SEED|all]  keep favourites but stop showing and breeding them\n"
+           "  mira active [N|SEED|all]   put passive favourites back into rotation\n"
            "  mira show SEED|KIND  crossfade to a seed, a kind or a group (mira show ice, mira show space)\n"
            "  mira now             what is on screen\n"
            "  mira outputs         list monitors\n"
@@ -1119,6 +1179,24 @@ int main(int argc, char **argv) {
         return send_sig(SIGUSR1);
     }
     if (!strcmp(cmd, "fav")) return send_sig(SIGUSR2);
+    if (!strcmp(cmd, "favs")) { list_favs(); return 0; }
+    /* a passive like: remembered, but neither rotation nor taste hears of it */
+    if (!strcmp(cmd, "pfav")) {
+        char path[512];
+        static char line[1][512];
+        runtime_path(path, sizeof path, "current");
+        if (read_lines(path, line, 1) != 1) { fprintf(stderr, "mira: not running\n"); return 1; }
+        state_path(path, sizeof path, "favorites.passive");
+        static char have[256][512];
+        int n = read_lines(path, have, 256);
+        for (int i = 0; i < n; i++)
+            if (strtoull(have[i], NULL, 0) == strtoull(line[0], NULL, 0)) { printf("already kept\n"); return 0; }
+        if (write_lines(path, line, 1, "a")) return 1;
+        printf("kept %.18s\n", line[0]);
+        return 0;
+    }
+    if (!strcmp(cmd, "passive")) return move_favs(true, argc > 2 ? argv[2] : NULL);
+    if (!strcmp(cmd, "active")) return move_favs(false, argc > 2 ? argv[2] : NULL);
     if (!strcmp(cmd, "show")) {
         if (argc < 3) { fprintf(stderr, "usage: mira show SEED|KIND\n"); return 2; }
         char path[512];
