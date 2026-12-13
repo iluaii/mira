@@ -25,6 +25,8 @@
 #include "png.h"
 #include "sim.h"
 #include "wall.h"
+#include "music.h"
+#include "weather.h"
 #include "wl.h"
 
 static char **g_argv;
@@ -60,7 +62,7 @@ static void runtime_path(char *out, size_t n, const char *file) {
     snprintf(out, n, "%s/mira.%s", r && *r ? r : "/tmp", file);
 }
 
-static int sim_index(int kind) { return kind - (gen_kind_count() - 3); }
+static int sim_index(int kind) { return gen_sim_index(kind); }
 
 /* ---------- taste: per-kind weights learnt from likes and skips ---------- */
 
@@ -131,6 +133,12 @@ typedef struct {
     float mouse[4];
     float ambw, ambcol[3], motion;
     float bright, speedmul;
+    Overlay *ov;
+    Weather wx;
+    float mpal[4][3], mlevel;
+    uint64_t hist[64];
+    int nhist;
+    bool no_weather;
 } Engine;
 
 static void wall_sync(Engine *e, bool force) {
@@ -204,6 +212,11 @@ static void finish_transition(Engine *e) {
 
 static void start_transition(Engine *e, uint64_t seed, double now) {
     finish_transition(e);
+    /* remember what was on screen, for mira prev */
+    if (e->seed[0] && (!e->nhist || e->hist[e->nhist - 1] != e->seed[0])) {
+        if (e->nhist == 64) { memmove(e->hist, e->hist + 1, sizeof e->hist[0] * 63); e->nhist--; }
+        e->hist[e->nhist++] = e->seed[0];
+    }
     if (load_scene(e, 1, seed) != 0) return;
     e->trans = true;
     e->mix = 0;
@@ -221,7 +234,7 @@ static int pick_kind(Engine *e) {
     for (int k = 0; k < gen_kind_count(); k++) {
         int cat = gen_kind_cat(k);
         float cw = cat == GEN_CAT_ABSTRACT ? e->cfg.w_abstract : cat == GEN_CAT_WALL ? e->cfg.w_wallpaper : e->cfg.w_simulation;
-        if (gen_is_sim(k) && sim_index(k) == SIM_SLIME && !e->g.es31) cw = 0;
+        if (gen_is_sim(k) && SIM_NEEDS_COMPUTE(sim_index(k)) && !e->g.es31) cw = 0;
         /* a group's share does not depend on how many kinds it has */
         w[k] = fmaxf(cw, 0) * fmaxf(e->cfg.family[k], 0) * (e->cfg.taste ? e->taste[k] : 1) / in_cat[cat];
         tot += w[k];
@@ -306,6 +319,14 @@ static void engine_step(Engine *e, double now, float dt) {
         e->next_wander = now + 3 + rndf() * 5;
     }
 
+    if (e->live) {
+        MusicState m = c->music ? music_get() : (MusicState){0};
+        float target = m.playing ? c->music_palette : 0;
+        e->mlevel += (target - e->mlevel) * (1 - expf(-dt * 0.5f));
+        if (m.playing)
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 3; j++) e->mpal[i][j] += (m.pal[i][j] - e->mpal[i][j]) * (1 - expf(-dt * 0.7f));
+    }
     if (c->audio && e->live) e->au = audio_get();
     else memset(&e->au, 0, sizeof e->au);
     if (e->au.beats != e->beats_seen) {
@@ -351,7 +372,10 @@ static void engine_frame(Engine *e, float dt) {
     static const float neutral[4][3] = {{.05f, .04f, .07f}, {.30f, .22f, .35f}, {.93f, .55f, .30f}, {.95f, .93f, .90f}};
     float th = fminf(fmaxf(c->r_theme, 0), 1);
     for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 3; j++) in.pal[i][j] = neutral[i][j] + (e->f.pal[i][j] - neutral[i][j]) * th;
+        for (int j = 0; j < 3; j++) {
+            in.pal[i][j] = neutral[i][j] + (e->f.pal[i][j] - neutral[i][j]) * th;
+            in.pal[i][j] += (e->mpal[i][j] - in.pal[i][j]) * e->mlevel;
+        }
     in.opacity = c->opacity;
     in.audio[0] = e->au.bass;
     in.audio[1] = e->au.mid;
@@ -377,6 +401,10 @@ static void engine_frame(Engine *e, float dt) {
         else gfx_draw_scene(&e->g, s, &in);
     }
     gfx_finish(&e->g, &in, e->trans);
+    if (!e->no_weather) {
+        if (!e->ov) e->ov = overlay_create();
+        if (e->ov) overlay_draw(e->ov, &e->g, &in, &e->wx, c->weather_piles, dt);
+    }
 }
 
 static void engine_seed(Engine *e, uint64_t seed) {
@@ -542,6 +570,8 @@ static void apply_live(Engine *e, Wl *wl, const Config *old) {
     if (c->audio) audio_set_gain(c->audio_gain);
     if (c->ambient && !wl->cap.active) wl_capture_start(wl, c->mirror);
     if (!c->ambient && wl->cap.active) { wl_capture_stop(wl); e->g.amb_on = false; }
+    if (c->music) music_start();
+    else music_stop();
     if (strcmp(c->wallpaper_path, old->wallpaper_path)) wall_sync(e, true);
 }
 
@@ -597,9 +627,29 @@ static int run_live(Config *cfg) {
             runtime_path(path, sizeof path, "show");
             uint64_t s = 0;
             FILE *sf = fopen(path, "r");
-            if (sf) { char b[64]; if (fgets(b, sizeof b, sf)) s = strtoull(b, NULL, 0); fclose(sf); unlink(path); }
+            bool back = false;
+            if (sf) {
+                char b[64];
+                if (fgets(b, sizeof b, sf)) {
+                    if (!strncmp(b, "prev", 4)) back = true;
+                    else s = strtoull(b, NULL, 0);
+                }
+                fclose(sf);
+                unlink(path);
+            }
+            if (back) {
+                finish_transition(e);
+                if (e->nhist) {
+                    uint64_t p = e->hist[--e->nhist];
+                    start_transition(e, p, now);
+                    e->nhist--;   /* start_transition pushed what we left; going back should not */
+                    if (e->nhist < 0) e->nhist = 0;
+                }
+                continue;
+            }
             /* moving on quickly from something is a vote against it */
-            if (!s && e->cfg.taste && now - e->last_switch < 30) skip(e, e->seed[e->trans ? 1 : 0]);
+            if (!s && e->cfg.taste && now - e->last_switch > 3 && now - e->last_switch < 30)
+                skip(e, e->seed[e->trans ? 1 : 0]);
             start_transition(e, s ? s : next_seed(e), now);
         }
         if (sig_fav) {
@@ -611,6 +661,12 @@ static int run_live(Config *cfg) {
             if (ff) { fprintf(ff, "0x%016llx  %s\n", (unsigned long long)e->seed[sl], e->desc[sl]); fclose(ff); }
             if (e->cfg.taste) like(e, e->seed[sl]);
             fprintf(stderr, "mira: saved 0x%016llx\n", (unsigned long long)e->seed[sl]);
+        }
+        if (now >= next_cfg) {
+            Weather wx = weather_now(&e->cfg);
+            if (wx.kind != e->wx.kind || fabsf(wx.amount - e->wx.amount) > 0.05f)
+                fprintf(stderr, "mira: weather: %s\n", wx.kind == WX_NONE ? "clear" : wx.what);
+            e->wx = wx;
         }
         if (now >= next_cfg) {
             next_cfg = now + 2;
@@ -715,6 +771,8 @@ static int run_live(Config *cfg) {
     unlink(pidfile);
     unlink(curfile);
     if (e->cfg.audio) audio_stop();
+    music_stop();
+    weather_stop();
     if (e->f.pid > 0) kill(e->f.pid, SIGTERM);
     wl_capture_stop(&wl);
     wl_teardown(&wl);
@@ -797,43 +855,31 @@ static int list_outputs(const Config *c) {
     return 0;
 }
 
-/* sets [general] output = "NAME" in the config, keeping everything else */
 static int set_output(const char *name) {
-    const char *path = config_path();
-    if (access(path, F_OK) != 0) config_write_template(path);
-    FILE *f = fopen(path, "r");
-    if (!f) { fprintf(stderr, "mira: cannot read %s\n", path); return 1; }
-    char *out = NULL;
-    size_t on = 0;
-    FILE *o = open_memstream(&out, &on);
-    char line[1024], section[64] = "";
-    bool done = false;
-    while (fgets(line, sizeof line, f)) {
-        char *s = line;
-        while (*s == ' ' || *s == '\t') s++;
-        if (*s == '[') {
-            if (!done && !strcmp(section, "general")) { fprintf(o, "output = \"%s\"\n\n", name); done = true; }
-            char *e = strchr(s, ']');
-            snprintf(section, sizeof section, "%.*s", e ? (int)(e - s - 1) : 0, s + 1);
-        }
-        if (!done && (!strcmp(section, "general") || !section[0]) && !strncmp(s, "output", 6) &&
-            (s[6] == ' ' || s[6] == '=' || s[6] == '\t')) {
-            fprintf(o, "output = \"%s\"\n", name);
-            done = true;
-            continue;
-        }
-        fputs(line, o);
-    }
-    if (!done) fprintf(o, "\n[general]\noutput = \"%s\"\n", name);
-    fclose(f);
-    fclose(o);
-    f = fopen(path, "w");
-    if (!f) { free(out); fprintf(stderr, "mira: cannot write %s\n", path); return 1; }
-    fwrite(out, 1, on, f);
-    fclose(f);
-    free(out);
-    printf("mira: output = \"%s\" in %s%s\n", name, path, running_pid() ? "; the running mira moves there in ~2 s" : "");
+    char v[128];
+    snprintf(v, sizeof v, "\"%s\"", name);
+    if (config_set("general", "output", v) != 0) { fprintf(stderr, "mira: cannot write %s\n", config_path()); return 1; }
+    printf("mira: output = \"%s\" in %s%s\n", name, config_path(), running_pid() ? "; the running mira moves there in ~2 s" : "");
     return 0;
+}
+
+/* mira on/off KIND|abstract|wallpaper|simulation ... */
+static int switch_kinds(int argc, char **argv, bool on) {
+    int bad = 0;
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        int rc = -2;
+        if (!strcmp(a, "abstract") || !strcmp(a, "wallpaper") || !strcmp(a, "simulation"))
+            rc = config_set("scenes", a, on ? "1.0" : "0");
+        else
+            for (int k = 0; k < gen_kind_count(); k++)
+                if (!strcmp(a, gen_kind_name(k))) rc = config_set("families", a, on ? "true" : "false");
+        if (rc == -2) { fprintf(stderr, "mira: no kind or group '%s' (see mira kinds)\n", a); bad++; }
+        else if (rc != 0) { fprintf(stderr, "mira: cannot write %s\n", config_path()); return 1; }
+        else printf("mira: %s %s\n", a, on ? "on" : "off");
+    }
+    if (argc < 3) { fprintf(stderr, "usage: mira %s KIND|abstract|wallpaper|simulation ...\n", on ? "on" : "off"); return 2; }
+    return bad ? 1 : 0;
 }
 
 /* ---------- offline ---------- */
@@ -867,12 +913,48 @@ static uint64_t parse_kind_or_seed(const char *a) {
 static int run_shot(Config *cfg, uint64_t seed, float secs, const char *out, int w, int h) {
     Engine *e = calloc(1, sizeof *e);
     if (offline_init(e, cfg, w, h, cfg->scale) != 0) return 1;
+    e->wx = weather_now(cfg);
     engine_seed(e, seed);
     if (load_scene(e, 0, seed) != 0) return 1;
     sim_run(e, secs);
     uint8_t *px = malloc((size_t)w * h * 4);
     gfx_read(&e->g, px);
     png_write_rgba(out, px, w, h, 1);
+    printf("0x%016llx  %s  -> %s\n", (unsigned long long)e->seed[0], e->desc[0], out);
+    return 0;
+}
+
+/* renders a scene to a video file through ffmpeg */
+static int run_record(Config *cfg, uint64_t seed, float secs, const char *out, int w, int h, int fps) {
+    if (strchr(out, '\'')) { fprintf(stderr, "mira: no quotes in the file name, please\n"); return 2; }
+    Engine *e = calloc(1, sizeof *e);
+    if (offline_init(e, cfg, w, h, cfg->scale) != 0) return 1;
+    e->f.ntr = 0;   /* no pretend windows bending the picture */
+    e->wx = weather_now(cfg);
+    engine_seed(e, seed);
+    if (load_scene(e, 0, seed) != 0) return 1;
+    /* let the scene settle before the first recorded frame */
+    sim_run(e, 4);
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd,
+             "ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -vf vflip "
+             "-c:v libx264 -preset medium -crf 17 -pix_fmt yuv420p -movflags +faststart '%s'",
+             w, h, fps, out);
+    FILE *p = popen(cmd, "w");
+    if (!p) { perror("mira: ffmpeg"); return 1; }
+    uint8_t *px = malloc((size_t)w * h * 4);
+    int frames = (int)(secs * fps);
+    for (int i = 0; i < frames; i++) {
+        engine_step(e, 4 + (double)i / fps, 1.0f / fps);
+        engine_frame(e, 1.0f / fps);
+        gfx_read(&e->g, px);
+        if (fwrite(px, 1, (size_t)w * h * 4, p) != (size_t)w * h * 4) { fprintf(stderr, "mira: ffmpeg stopped\n"); break; }
+        if (i % fps == 0) { fprintf(stderr, "\rmira: %d/%d s", i / fps, (int)secs); fflush(stderr); }
+    }
+    fprintf(stderr, "\n");
+    int rc = pclose(p);
+    free(px);
+    if (rc != 0) { fprintf(stderr, "mira: ffmpeg failed\n"); return 1; }
     printf("0x%016llx  %s  -> %s\n", (unsigned long long)e->seed[0], e->desc[0], out);
     return 0;
 }
@@ -886,6 +968,7 @@ static int run_sheet(Config *cfg, int n, uint64_t start, const char *out, float 
     uint8_t *px = malloc((size_t)cw * ch * 4);
     Engine *e = calloc(1, sizeof *e);
     if (offline_init(e, cfg, cw, ch, 1.0f) != 0) return 1;
+    e->no_weather = true;
     rng_s = start;
     for (int i = 0; i < n; i++) {
         uint64_t seed = only ? parse_kind_or_seed(only) : next_seed(e);
@@ -915,6 +998,7 @@ static int run_sheet(Config *cfg, int n, uint64_t start, const char *out, float 
 static int run_check(Config *cfg, int n, uint64_t start) {
     Engine *e = calloc(1, sizeof *e);
     if (offline_init(e, cfg, 64, 64, 1.0f) != 0) return 1;
+    if (!overlay_create()) { printf("FAIL weather overlay\n"); return 1; }
     rng_s = start;
     int bad = 0, done = 0;
     char err[8192];
@@ -951,14 +1035,21 @@ static void usage(void) {
     printf("mira — living wallpaper for the second monitor\n\n"
            "  mira                 run\n"
            "  mira next            new scene (skipping one quickly tells mira you did not like it)\n"
+           "  mira prev            back to the scene before\n"
            "  mira fav             like the current scene: saved, shown again, bred from\n"
            "  mira show SEED|KIND  crossfade to a seed or a kind (mira show ice)\n"
            "  mira now             what is on screen\n"
            "  mira outputs         list monitors\n"
            "  mira output NAME     move mira to that monitor\n"
            "  mira config [--force]  write the commented config with every setting\n"
-           "  mira kinds           every kind of scene, its weight and what mira learnt you like\n"
+           "  mira kinds           every kind of scene, on or off, and what mira learnt you like\n"
+           "  mira off KIND...     never show these (a kind, or abstract / wallpaper / simulation)\n"
+           "  mira on KIND...      show them again\n"
+           "  mira weather MODE    auto / snow / rain / storm / off / toggle\n"
+           "  mira set SECTION KEY VALUE   change any setting from the shell\n"
            "  mira shot [SEED|KIND] [-t SEC] [-o FILE] [-s WxH]   render offscreen to PNG\n"
+           "  mira record [now|SEED|KIND] [-t SEC] [-s WxH] [--phone] [--fps N] [-o FILE.mp4]\n"
+           "                       record a scene to video (--phone = 1080x2400 portrait)\n"
            "  mira sheet [N] [SEED] [FILE] [KIND]                 contact sheet\n"
            "  mira check [N]       compile N scenes and run every simulation\n\n"
            "config: %s\n", config_path());
@@ -975,6 +1066,13 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "run")) return run_live(&cfg);
     if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) { usage(); return 0; }
     if (!strcmp(cmd, "next")) return send_sig(SIGUSR1);
+    if (!strcmp(cmd, "prev")) {
+        char path[512];
+        runtime_path(path, sizeof path, "show");
+        FILE *f = fopen(path, "w");
+        if (f) { fputs("prev\n", f); fclose(f); }
+        return send_sig(SIGUSR1);
+    }
     if (!strcmp(cmd, "fav")) return send_sig(SIGUSR2);
     if (!strcmp(cmd, "show")) {
         if (argc < 3) { fprintf(stderr, "usage: mira show SEED|KIND\n"); return 2; }
@@ -994,6 +1092,30 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(cmd, "outputs")) return list_outputs(&cfg);
+    if (!strcmp(cmd, "on")) return switch_kinds(argc, argv, true);
+    if (!strcmp(cmd, "weather")) {
+        static const char *modes[] = {"auto", "snow", "rain", "storm", "off"};
+        const char *m = argc > 2 ? argv[2] : NULL;
+        if (m && !strcmp(m, "toggle")) m = strcmp(cfg.weather_mode, "off") ? "off" : "auto";
+        bool ok = false;
+        for (int i = 0; m && i < 5; i++) ok |= !strcmp(m, modes[i]);
+        if (!ok) {
+            printf("weather now: %s\nusage: mira weather auto|snow|rain|storm|off|toggle\n", cfg.weather_mode);
+            return m ? 2 : 0;
+        }
+        char v[32];
+        snprintf(v, sizeof v, "\"%s\"", m);
+        if (config_set("weather", "mode", v) != 0) return 1;
+        printf("mira: weather %s\n", m);
+        return 0;
+    }
+    if (!strcmp(cmd, "set")) {
+        if (argc < 5) { fprintf(stderr, "usage: mira set SECTION KEY VALUE   (strings in quotes: '\"text\"')\n"); return 2; }
+        if (config_set(argv[2], argv[3], argv[4]) != 0) return 1;
+        printf("mira: [%s] %s = %s\n", argv[2], argv[3], argv[4]);
+        return 0;
+    }
+    if (!strcmp(cmd, "off")) return switch_kinds(argc, argv, false);
     if (!strcmp(cmd, "output")) return argc < 3 ? list_outputs(&cfg) : set_output(argv[2]);
     if (!strcmp(cmd, "config")) {
         const char *path = config_path();
@@ -1010,7 +1132,14 @@ int main(int argc, char **argv) {
         taste_load(t);
         const char *cats[] = {"abstract", "wallpaper", "simulation"};
         for (int k = 0; k < gen_kind_count(); k++)
-            printf("%-13s %-10s weight %.2f  taste %.2f\n", gen_kind_name(k), cats[gen_kind_cat(k)], cfg.family[k], t[k]);
+        {
+            int c = gen_kind_cat(k);
+            float gw = c == GEN_CAT_ABSTRACT ? cfg.w_abstract : c == GEN_CAT_WALL ? cfg.w_wallpaper : cfg.w_simulation;
+            const char *st = cfg.family[k] <= 0 || gw <= 0 ? "off" : cfg.family[k] == 1 ? "on" : "on x";
+            printf("%-13s %-10s %s", gen_kind_name(k), cats[c], st);
+            if (!strcmp(st, "on x")) printf("%.2g", cfg.family[k]);
+            printf("%*s taste %.2f\n", !strcmp(st, "on x") ? 2 : 5, "", t[k]);
+        }
         return 0;
     }
     if (!strcmp(cmd, "shot")) {
@@ -1026,6 +1155,32 @@ int main(int argc, char **argv) {
         }
         if (!seed) seed = gen_seed((int)(rnd64() % (uint64_t)gen_kind_count()), rnd64());
         return run_shot(&cfg, seed, secs, out, w, h);
+    }
+    if (!strcmp(cmd, "record")) {
+        uint64_t seed = 0;
+        float secs = 30;
+        const char *out = "mira.mp4";
+        int w = 1920, h = 1080, fps = 30;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "-t") && i + 1 < argc) secs = strtof(argv[++i], NULL);
+            else if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else if (!strcmp(argv[i], "-s") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &w, &h);
+            else if (!strcmp(argv[i], "--fps") && i + 1 < argc) fps = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--phone")) { w = 1080; h = 2400; }
+            else if (!strcmp(argv[i], "now")) {
+                char path[512], line[512];
+                runtime_path(path, sizeof path, "current");
+                FILE *f = fopen(path, "r");
+                if (f && fgets(line, sizeof line, f)) seed = strtoull(line, NULL, 0);
+                if (f) fclose(f);
+                if (!seed) { fprintf(stderr, "mira: not running, nothing is on screen\n"); return 1; }
+            } else seed = parse_kind_or_seed(argv[i]);
+        }
+        w &= ~1;
+        h &= ~1;
+        if (fps < 1) fps = 30;
+        if (!seed) seed = gen_seed((int)(rnd64() % (uint64_t)gen_kind_count()), rnd64());
+        return run_record(&cfg, seed, secs, out, w, h, fps);
     }
     if (!strcmp(cmd, "sheet")) {
         int n = argc > 2 ? atoi(argv[2]) : 12;

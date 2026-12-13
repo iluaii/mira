@@ -40,6 +40,14 @@ typedef struct {
     float taste_learn, taste_breed;
     /* [sim] */
     float physarum_agents, rd_steps, fluid_res;
+    /* [music] */
+    bool music;
+    float music_palette;
+    /* [weather] */
+    char weather_mode[16];
+    float weather_amount, weather_wind;
+    bool weather_piles, weather_season, weather_online;
+    char weather_lat[32], weather_lon[32];
     /* [guard] */
     bool guard;
     float guard_budget, guard_min_scale;
@@ -57,5 +65,8 @@ const char *config_path(void);
 long long config_mtime(void);
 /* Writes the fully commented default config to path. */
 int config_write_template(const char *path);
+/* Sets section.key = val (val written as is: quote strings yourself) in the
+ * config file, keeping everything else. */
+int config_set(const char *section, const char *key, const char *val);
 
 #endif

@@ -22,6 +22,8 @@ int gen_kind_count(void);
 const char *gen_kind_name(int kind);
 int gen_kind_cat(int kind);
 int gen_is_sim(int kind);
+/* index among the simulations (SIM_* in sim.h) */
+int gen_sim_index(int kind);
 int gen_seed_kind(uint64_t seed);
 uint64_t gen_seed(int kind, uint64_t bits);
 /* child of two seeds, usually with one gene mutated */

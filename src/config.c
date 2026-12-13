@@ -3,6 +3,7 @@
  * line saying what it changes. The parser, the defaults and the commented
  * template (`mira config`) are all read off that table, so they cannot drift.
  */
+#define _GNU_SOURCE
 #include "config.h"
 #include "gen.h"
 
@@ -82,6 +83,18 @@ static const Opt opts[] = {
     F("sim", "rd_steps", rd_steps, "8", "reaction-diffusion steps per frame (faster growth, more GPU)"),
     F("sim", "fluid_res", fluid_res, "256", "fluid grid width"),
 
+    B("music", "enabled", music, "true", "while something plays, take colours from its cover art (any MPRIS player: Firefox, mpv, Spotify...)"),
+    F("music", "palette", music_palette, "0.7", "how strongly the cover's colours recolour the shader scenes"),
+
+    S("weather", "mode", weather_mode, "auto", "auto = real weather if online, else snow in winter; or snow / rain / storm / off"),
+    F("weather", "amount", weather_amount, "1.0", "how much snow or rain"),
+    F("weather", "wind", weather_wind, "0.15", "sideways drift for snow you set by hand, -1..1 (real weather brings its own)"),
+    B("weather", "piles", weather_piles, "true", "snow settles on the tops of the other monitor's windows and on the bottom edge"),
+    B("weather", "season", weather_season, "true", "in auto mode without online weather: snow in December, January and February"),
+    B("weather", "online", weather_online, "false", "fetch the real weather every 15 min from open-meteo.com (sends latitude/longitude there)"),
+    S("weather", "latitude", weather_lat, "", "your latitude for online weather, e.g. \"52.52\""),
+    S("weather", "longitude", weather_lon, "", "your longitude for online weather, e.g. \"13.40\""),
+
     B("guard", "enabled", guard, "true", "lag guard: mira watches its own GPU time and lowers quality instead of stuttering"),
     F("guard", "budget_ms", guard_budget, "8", "GPU milliseconds per frame mira may use; above it the render scale drops, then the fps"),
     F("guard", "min_scale", guard_min_scale, "1.0", "the guard never renders below this scale"),
@@ -91,10 +104,17 @@ static const Opt opts[] = {
 };
 #define NOPTS (sizeof opts / sizeof opts[0])
 
+/* numbers also take true/false, so a weight doubles as a switch */
+static float num(const char *v) {
+    if (!strcmp(v, "true") || !strcmp(v, "on")) return 1;
+    if (!strcmp(v, "false") || !strcmp(v, "off")) return 0;
+    return strtof(v, NULL);
+}
+
 static void set(Config *c, const Opt *o, const char *v) {
     char *p = (char *)c + o->off;
     switch (o->type) {
-    case T_F: *(float *)p = strtof(v, NULL); break;
+    case T_F: *(float *)p = num(v); break;
     case T_B: *(bool *)p = !strcmp(v, "true") || !strcmp(v, "1"); break;
     case T_U64: *(uint64_t *)p = strtoull(v, NULL, 0); break;
     case T_S: snprintf(p, o->size, "%s", v); break;
@@ -165,7 +185,7 @@ long long config_load(Config *c) {
         bool found = false;
         if (!strcmp(section, "families")) {
             for (int i = 0; i < gen_kind_count(); i++)
-                if (!strcmp(gen_kind_name(i), k)) { c->family[i] = strtof(v, NULL); found = true; }
+                if (!strcmp(gen_kind_name(i), k)) { c->family[i] = num(v); found = true; }
         } else {
             for (size_t i = 0; i < NOPTS; i++) {
                 /* keys of the old flat format still work when there is no section */
@@ -192,6 +212,55 @@ long long config_load(Config *c) {
     return config_mtime();
 }
 
+int config_set(const char *section, const char *key, const char *val) {
+    const char *path = config_path();
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        if (config_write_template(path) != 0) return -1;
+        f = fopen(path, "r");
+        if (!f) return -1;
+    }
+    char *out = NULL;
+    size_t on = 0;
+    FILE *o = open_memstream(&out, &on);
+    char line[1024], sec[64] = "";
+    bool done = false, seen_sec = false;
+    size_t kl = strlen(key);
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '[') {
+            if (!done && !strcmp(sec, section)) {
+                /* section ends without the key: add it at its end */
+                fprintf(o, "%s = %s\n\n", key, val);
+                done = true;
+            }
+            char *e = strchr(s, ']');
+            snprintf(sec, sizeof sec, "%.*s", e ? (int)(e - s - 1) : 0, s + 1);
+            if (!strcmp(sec, section)) seen_sec = true;
+        }
+        if (!done && !strcmp(sec, section) && !strncmp(s, key, kl) &&
+            (s[kl] == ' ' || s[kl] == '=' || s[kl] == '\t')) {
+            fprintf(o, "%s = %s\n", key, val);
+            done = true;
+            continue;
+        }
+        fputs(line, o);
+    }
+    if (!done) {
+        if (!seen_sec) fprintf(o, "\n[%s]\n", section);
+        fprintf(o, "%s = %s\n", key, val);
+    }
+    fclose(f);
+    fclose(o);
+    f = fopen(path, "w");
+    if (!f) { free(out); return -1; }
+    fwrite(out, 1, on, f);
+    fclose(f);
+    free(out);
+    return 0;
+}
+
 int config_write_template(const char *path) {
     FILE *f = fopen(path, "w");
     if (!f) return -1;
@@ -210,14 +279,16 @@ int config_write_template(const char *path) {
         if (opts[i].type == T_S) fprintf(f, "%s = \"%s\"\n", opts[i].key, opts[i].def);
         else fprintf(f, "%s = %s\n", opts[i].key, opts[i].def);
         if (!strcmp(opts[i].section, "scenes") && !strcmp(opts[i].key, "seed")) {
-            fprintf(f, "\n[families]\n# Weight of each kind of scene inside its group; 0 = never, 2 = twice as often.\n");
+            fprintf(f, "\n[families]\n# Switches for every kind of scene: false = never shown.\n"
+                       "# A number works too: 0.5 = half as often, 2 = twice as often.\n"
+                       "# From the shell: mira off ice planet / mira on ice\n");
             int cat = -1;
             for (int k = 0; k < gen_kind_count(); k++) {
                 if (gen_kind_cat(k) != cat) {
                     cat = gen_kind_cat(k);
                     fprintf(f, "# %s\n", cat == 0 ? "abstract" : cat == 1 ? "on the wallpaper" : "simulations");
                 }
-                fprintf(f, "%s = 1.0\n", gen_kind_name(k));
+                fprintf(f, "%s = true\n", gen_kind_name(k));
             }
         }
     }

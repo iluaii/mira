@@ -19,12 +19,23 @@ or wrapped round a turning planet. Picking a new wallpaper in fwm reaches mira
 within a few seconds. The top bit of a seed says which kind it is, so a seed
 always means the same picture.
 
-Three kinds are not shaders but simulations that grow instead of looping
-(compute shaders, GLES 3.1): **slime** — 400k Physarum agents of up to three
-species laying and following trails, some of them drawn to the bright parts of
-the wallpaper; **reaction** — Gray-Scott reaction-diffusion (coral, mitosis,
-worms, mazes…) whose feed rate follows the wallpaper; **fluid** — stable
-fluids in which the wallpaper is the paint.
+Seven kinds are not shaders but simulations that grow instead of looping:
+**slime** — 400k Physarum agents laying and following trails; **reaction** —
+Gray-Scott reaction-diffusion whose feed rate follows the wallpaper; **fluid**
+— stable fluids in which the wallpaper is the paint; **lenia** — continuous
+Game of Life, colonies of soft creatures; **life** — particle life, coloured
+particles that attract and repel by a random rule table until organisms
+assemble; **flock** — boids, murmurations that swirl round the windows and
+scatter on beats; **sand** — the wallpaper crumbles into sand, piles up on
+shelves at the tops of windows, and drains away.
+
+Over any scene there can be **weather**: snow that settles in drifts on the
+tops of the other monitor's windows and along the bottom, rain running down
+the glass and bending the picture, storms with lightning. `auto` follows the
+real weather when `[weather] online` is on (open-meteo.com, coordinates from
+the config) and otherwise snows in winter.
+
+While music plays, its **cover art** recolours the shader scenes.
 
 What drives it, each link with its own weight in `[react]`:
 
@@ -78,7 +89,13 @@ mira now             # what is on screen
 mira outputs         # list monitors
 mira output NAME     # move mira to another monitor
 mira config          # write the commented config with every setting
-mira kinds           # every kind, its weight and the learnt taste
+mira kinds           # every kind, on or off, and the learnt taste
+mira off ice planet  # never show these (also: abstract / wallpaper / simulation)
+mira on ice          # show them again
+mira prev            # back to the scene before
+mira weather snow    # auto / snow / rain / storm / off / toggle
+mira set SECTION KEY VALUE                          # any setting from the shell
+mira record [now|SEED|KIND] [-t SEC] [-s WxH] [--phone] [-o FILE.mp4]
 mira shot [SEED|KIND] [-t SEC] [-o FILE] [-s WxH]   # render offscreen to PNG
 mira sheet [N] [SEED] [FILE] [KIND]                 # contact sheet
 mira check [N]                                      # compile scenes, run sims
@@ -90,5 +107,6 @@ mira check [N]                                      # compile scenes, run sims
 key. Sections: `[general]` (monitor, fps, render scale), `[scenes]` (timing,
 shares of abstract / wallpaper / simulation), `[families]` (a weight per
 kind, 0 removes it), `[react]` (what drives what), `[audio]`, `[ambient]`,
-`[wallpaper]`, `[time]`, `[taste]`, `[sim]`, `[guard]`. Edits apply within two seconds;
+`[wallpaper]`, `[time]`, `[taste]`, `[sim]`, `[music]`, `[weather]`, `[guard]`.
+Every kind in `[families]` is a switch (`true` / `false`) or a weight. Edits apply within two seconds;
 changing the monitor or the scale restarts mira on its own.

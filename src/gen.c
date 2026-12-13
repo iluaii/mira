@@ -180,7 +180,7 @@ enum {
     F_COUNT
 };
 /* simulations are kinds too, after the shader families */
-enum { K_SLIME = F_COUNT, K_REACTION, K_FLUID, K_COUNT };
+enum { K_SLIME = F_COUNT, K_REACTION, K_FLUID, K_LENIA, K_LIFE, K_FLOCK, K_SAND, K_COUNT };
 #define F_ABSTRACT F_GLASS
 static const char *family_names[F_COUNT] = {
     "warp", "voronoi", "julia", "kifs", "waves", "gyroid", "repeat",
@@ -188,7 +188,7 @@ static const char *family_names[F_COUNT] = {
     "coral", "stars",
     "glass", "ice", "blackhole", "melt", "kaleido-wall", "mosaic", "shatter", "chroma", "planet", "spill"
 };
-static const char *sim_names[3] = {"slime", "reaction", "fluid"};
+static const char *sim_names[K_COUNT - F_COUNT] = {"slime", "reaction", "fluid", "lenia", "life", "flock", "sand"};
 
 static int iswall(int f) { return f >= F_GLASS; }
 static int is3d(int f) { return f == F_GYROID || f == F_REPEAT || f == F_PLANET; }
@@ -802,6 +802,7 @@ int gen_kind_count(void) { return K_COUNT; }
 const char *gen_kind_name(int k) { return k < F_COUNT ? family_names[k] : sim_names[k - F_COUNT]; }
 int gen_kind_cat(int k) { return k >= F_COUNT ? GEN_CAT_SIM : (iswall(k) ? GEN_CAT_WALL : GEN_CAT_ABSTRACT); }
 int gen_is_sim(int k) { return k >= F_COUNT; }
+int gen_sim_index(int k) { return k - F_COUNT; }
 int gen_seed_kind(uint64_t s) { return (int)((s >> 58) % K_COUNT); }
 uint64_t gen_seed(int kind, uint64_t bits) { return ((uint64_t)kind << 58) | (bits & ((1ULL << 58) - 1)); }
 
