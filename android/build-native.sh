@@ -4,7 +4,7 @@ set -e
 NDK=${NDK:-$(ls -d /opt/android-sdk/ndk/* | tail -1)}
 TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
 API=24
-SRC="jni/android.c ../src/gen.c ../src/gfx.c ../src/sim.c ../src/sim2.c ../src/weather.c ../src/config.c"
+SRC="jni/android.c ../src/gen.c ../src/gfx.c ../src/sim.c ../src/sim2.c ../src/weather.c ../src/visitor.c ../src/config.c"
 for abi in arm64-v8a armeabi-v7a; do
   case $abi in
     arm64-v8a) cc=$TC/aarch64-linux-android$API-clang ;;

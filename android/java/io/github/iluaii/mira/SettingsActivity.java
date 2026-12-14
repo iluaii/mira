@@ -432,15 +432,20 @@ public class SettingsActivity extends Activity {
         slider(c, "На картинке", "wallpaper", 0, 2, 0.1f, "%.1f");
         slider(c, "Симуляции", "simulation", 0, 2, 0.1f, "%.1f");
         slider(c, "Космос", "space", 0, 2, 0.1f, "%.1f");
+        slider(c, "Лабиринт", "labyrinth", 0, 2, 0.1f, "%.1f");
+        slider(c, "Бумажные гости, раз в", "visitors", 0, 900, 30, "%.0f с");
+        TextView vh = Ui.text(this, "Вырезки из лабиринта пролетают над другими сценами. 0 — никогда.", 13, Ui.DIM, Typeface_regular());
+        c.addView(vh, margins(-1, 4, 0, 0));
+        c.addView(small("Позвать гостя", cmd(7)), margins(-1, 10, 0, 0));
         slider(c, "Избранное", "favorites", 0, 1, 0.05f, "%.2f");
         toggle(c, "Учиться на оценках", "♥ и быстрый пропуск меняют шансы видов", "taste");
     }
 
     private void kindsCard() {
         LinearLayout c = card("Виды сцен", "Касание — включить или выключить. Долгое касание — показать сейчас.");
-        String[] cats = {"Абстракции", "На картинке", "Симуляции", "Космос"};
+        String[] cats = {"Абстракции", "На картинке", "Симуляции", "Космос", "Лабиринт"};
         String[] kinds = Native.kinds();
-        for (int cat = 0; cat < 4; cat++) {
+        for (int cat = 0; cat < cats.length; cat++) {
             TextView t = Ui.text(this, cats[cat], 14, Ui.DIM, Ui.MEDIUM);
             c.addView(t, margins(-1, 16, 0, 8));
             Ui.Flow f = new Ui.Flow(this);

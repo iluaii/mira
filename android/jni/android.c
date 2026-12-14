@@ -31,6 +31,7 @@
 #include "gfx.h"
 #include "sim.h"
 #include "weather.h"
+#include "visitor.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "mira", __VA_ARGS__)
 
@@ -59,7 +60,7 @@ static uint8_t *g_wall;           /* RGBA, top row first */
 static int g_wall_w, g_wall_h, g_wall_ver;
 static float g_pal[4][3] = {{.05f, .04f, .07f}, {.30f, .22f, .35f}, {.93f, .55f, .30f}, {.95f, .93f, .90f}};
 static char g_dir[512] = ".";
-static int g_cmd[7];              /* counters: next, fav, prev, show, shake, mutate, random */
+static int g_cmd[8];              /* counters: next, fav, prev, show, shake, mutate, random, visit */
 static int g_mut;                 /* which gene the last mutate changes */
 static uint64_t g_show;           /* seed for "show" */
 static char g_now[320];
@@ -286,6 +287,8 @@ typedef struct {
     float mouse[4];
     float bright, speedmul;
     Overlay *ov;
+    Visitor *vis;
+    bool visit_now;
     Weather wx;
     uint64_t hist[64];
     int nhist;
@@ -397,7 +400,7 @@ static int pick_kind(Engine *e) {
     for (int k = 0; k < gen_kind_count(); k++) {
         int cat = gen_kind_cat(k);
         float cw = cat == GEN_CAT_ABSTRACT ? e->cfg.w_abstract : cat == GEN_CAT_WALL ? e->cfg.w_wallpaper
-                 : cat == GEN_CAT_SIM ? e->cfg.w_simulation : e->cfg.w_space;
+                 : cat == GEN_CAT_SIM ? e->cfg.w_simulation : cat == GEN_CAT_SPACE ? e->cfg.w_space : e->cfg.w_labyrinth;
         if (gen_is_sim(k) && SIM_NEEDS_COMPUTE(gen_sim_index(k)) && !e->g.es31) cw = 0;
         w[k] = fmaxf(cw, 0) * fmaxf(e->cfg.family[k], 0) * (e->cfg.taste ? e->taste[k] : 1) / in_cat[cat];
         tot += w[k];
@@ -568,6 +571,14 @@ static void engine_frame(Engine *e, float dt) {
         else gfx_draw_scene(&e->g, s, &in);
     }
     gfx_finish(&e->g, &in, e->trans);
+    /* paper visitors from the labyrinth, never over a labyrinth scene itself */
+    if (!e->vis) e->vis = visitor_create();
+    if (e->vis) {
+        if (e->visit_now) { visitor_start(e->vis, (float)e->g.w / e->g.h); e->visit_now = false; }
+        bool lab = gen_kind_cat(gen_seed_kind(e->seed[0])) == GEN_CAT_LAB ||
+                   (e->trans && gen_kind_cat(gen_seed_kind(e->seed[1])) == GEN_CAT_LAB);
+        visitor_draw(e->vis, &e->g, &in, c->visitors, !lab, dt);
+    }
     if (e->wx.kind != WX_NONE || (e->ov && c->weather_piles)) {
         if (!e->ov) e->ov = overlay_create();
         if (e->ov) overlay_draw(e->ov, &e->g, &in, &e->wx, c->weather_piles, dt);
@@ -596,13 +607,13 @@ typedef struct {
     int ww, wh;
 } Inst;
 
-static void apply_shared(Engine *e, int cmd_seen[7], double now) {
+static void apply_shared(Engine *e, int cmd_seen[8], double now) {
     pthread_mutex_lock(&G);
     if (e->cfg_ver != g_cfg_ver) {
         e->cfg = g_cfg;
         e->cfg_ver = g_cfg_ver;
     }
-    int cmd[7];
+    int cmd[8];
     memcpy(cmd, g_cmd, sizeof cmd);
     uint64_t show = g_show;
     int mut = g_mut;
@@ -622,6 +633,10 @@ static void apply_shared(Engine *e, int cmd_seen[7], double now) {
         int k = ok[rnd64() % n];
         for (int tries = 0; k == cur && n > 1 && tries < 16; tries++) k = ok[rnd64() % n];
         start_transition(e, gen_seed(k, rnd64()), now);
+    }
+    if (cmd[7] != cmd_seen[7]) {   /* a paper visitor now */
+        cmd_seen[7] = cmd[7];
+        e->visit_now = true;
     }
     if (cmd[4] != cmd_seen[4]) {   /* shake the numbers: new targets for all sixteen, and haste */
         cmd_seen[4] = cmd[4];
@@ -678,7 +693,7 @@ static void *render_main(void *arg) {
     pthread_mutex_lock(&G);
     e->cfg = g_cfg;
     e->cfg_ver = g_cfg_ver;
-    int cmd_seen[7];
+    int cmd_seen[8];
     memcpy(cmd_seen, g_cmd, sizeof cmd_seen);
     uint64_t resume = g_last_seed;
     pthread_mutex_unlock(&G);
@@ -871,6 +886,7 @@ static void *render_main(void *arg) {
     }
 
     if (e->ov) overlay_destroy(e->ov);
+    visitor_destroy(e->vis);
     for (int s = 0; s < 2; s++) sim_destroy(e->sim[s]);
     gfx_unload(&e->g, 0);
     gfx_unload(&e->g, 1);
@@ -970,6 +986,8 @@ JNIEXPORT void JNICALL JF(set)(JNIEnv *env, jclass cls, jstring jkey, jfloat v) 
     else if (!strcmp(k, "wallpaper")) c->w_wallpaper = v;
     else if (!strcmp(k, "simulation")) c->w_simulation = v;
     else if (!strcmp(k, "space")) c->w_space = v;
+    else if (!strcmp(k, "labyrinth")) c->w_labyrinth = v;
+    else if (!strcmp(k, "visitors")) c->visitors = v;
     else if (!strcmp(k, "touch")) { c->r_cursor = v; c->r_windows = v; }
     else if (!strcmp(k, "night")) c->time = v > 0.5f;
     else if (!strcmp(k, "taste")) c->taste = v > 0.5f;
@@ -1033,9 +1051,9 @@ JNIEXPORT void JNICALL JF(setWall)(JNIEnv *env, jclass cls, jintArray px, jint w
     pthread_mutex_unlock(&G);
 }
 
-/* 0 next, 1 favourite, 2 previous, 4 shake the numbers, 6 a random scene */
+/* 0 next, 1 favourite, 2 previous, 4 shake the numbers, 6 a random scene, 7 a paper visitor */
 JNIEXPORT void JNICALL JF(command)(JNIEnv *env, jclass cls, jint c) {
-    if (c < 0 || c > 6 || c == 3 || c == 5) return;
+    if (c < 0 || c > 7 || c == 3 || c == 5) return;
     pthread_mutex_lock(&G);
     g_cmd[c]++;
     pthread_mutex_unlock(&G);
@@ -1107,7 +1125,7 @@ JNIEXPORT jfloatArray JNICALL JF(audioLevels)(JNIEnv *env, jclass cls) {
     return a;
 }
 
-/* "name|category" per kind; category: 0 abstract, 1 wallpaper, 2 simulation, 3 space */
+/* "name|category" per kind; category: 0 abstract, 1 wallpaper, 2 simulation, 3 space, 4 labyrinth */
 JNIEXPORT jobjectArray JNICALL JF(kinds)(JNIEnv *env, jclass cls) {
     int n = gen_kind_count();
     jobjectArray a = (*env)->NewObjectArray(env, n, (*env)->FindClass(env, "java/lang/String"), NULL);
