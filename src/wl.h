@@ -78,6 +78,8 @@ void wl_set_input(Wl *w, bool on);
 /* Ask for a frame callback; call right before presenting. */
 void wl_request_frame(Wl *w);
 void wl_teardown(Wl *w);
+/* Whether an output of this name is there now, with a mode. */
+bool wl_has_output(Wl *w, const char *name);
 
 /* Ambient capture of another output. */
 void wl_capture_start(Wl *w, const char *output);

@@ -129,8 +129,24 @@ static void reg_global(void *data, struct wl_registry *r, uint32_t name, const c
 }
 static void reg_remove(void *data, struct wl_registry *r, uint32_t name) {
     Wl *w = data;
+    for (int i = 0; i < w->nouts; i++) {
+        if (w->outs[i].gname != name) continue;
+        if (!strcmp(w->outs[i].name, w->name)) w->closed = true;
+        /* drop it, so a monitor that comes back (after a VT switch or sleep) gets a fresh slot */
+        if (w->outs[i].o) wl_output_destroy(w->outs[i].o);
+        for (int j = i; j + 1 < w->nouts; j++) {
+            w->outs[j] = w->outs[j + 1];
+            wl_output_set_user_data(w->outs[j].o, &w->outs[j]);
+        }
+        w->nouts--;
+        break;
+    }
+}
+
+bool wl_has_output(Wl *w, const char *name) {
     for (int i = 0; i < w->nouts; i++)
-        if (w->outs[i].gname == name && !strcmp(w->outs[i].name, w->name)) w->closed = true;
+        if (!strcmp(w->outs[i].name, name) && w->outs[i].w > 0 && w->outs[i].h > 0) return true;
+    return false;
 }
 static const struct wl_registry_listener reg_listener = {reg_global, reg_remove};
 

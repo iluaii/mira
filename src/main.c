@@ -866,6 +866,27 @@ static int run_live(Config *cfg) {
         wl_display_dispatch_pending(wl.dpy);
         if (prc > 0 && pfd[1].fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP))) fwm_read(&e->f, mono());
     }
+    if (!why && !sig_quit && wl.closed) {
+        /* the monitor went away: a VT switch or sleep takes every output for a while.
+         * Wait for it to come back and start over on it, instead of leaving it dark. */
+        fprintf(stderr, "mira: %s went away, waiting for it to come back\n", wl.name);
+        double since = mono();
+        while (!sig_quit && !why) {
+            if (wl_has_output(&wl, wl.name) && mono() - since > 2) { reexec = true; break; }
+            while (wl_display_prepare_read(wl.dpy) != 0) wl_display_dispatch_pending(wl.dpy);
+            wl_display_flush(wl.dpy);
+            struct pollfd pfd = {wl_display_get_fd(wl.dpy), POLLIN, 0};
+            int prc = poll(&pfd, 1, 1000);
+            if (prc > 0 && (pfd.revents & POLLIN)) {
+                if (wl_display_read_events(wl.dpy) < 0) { why = "lost the connection to the compositor"; break; }
+            } else {
+                wl_display_cancel_read(wl.dpy);
+            }
+            if (pfd.revents & (POLLERR | POLLHUP)) { why = "the compositor hung up"; break; }
+            wl_display_dispatch_pending(wl.dpy);
+        }
+        if (reexec) why = "the monitor is back, starting over on it";
+    }
     if (!why) why = sig_quit == SIGTERM ? "got SIGTERM" : sig_quit == SIGINT ? "got SIGINT" : sig_quit == SIGHUP ? "got SIGHUP"
                   : wl.closed ? "the monitor went away or the compositor closed the surface" : "asked to restart";
     fprintf(stderr, "mira: exiting: %s\n", why);
@@ -881,6 +902,10 @@ static int run_live(Config *cfg) {
     wl_capture_stop(&wl);
     wl_teardown(&wl);
     if (reexec) {
+        /* by its real path, so the restarted process is still called mira, not exe */
+        char self[4096];
+        ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+        if (n > 0) { self[n] = 0; execv(self, g_argv); }
         execv("/proc/self/exe", g_argv);
         perror("mira: restart");
         return 1;
