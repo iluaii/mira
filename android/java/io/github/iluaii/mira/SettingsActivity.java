@@ -1,5 +1,6 @@
 package io.github.iluaii.mira;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.WallpaperManager;
 import android.content.ClipData;
@@ -8,6 +9,7 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -34,9 +36,9 @@ import java.util.Locale;
 
 /** Everything `mira next / fav / prev / show / off / set` does on the desktop, as one screen. */
 public class SettingsActivity extends Activity {
-    private static final int PICK = 1;
+    private static final int PICK = 1, AUDIO = 2;
     private LinearLayout root;
-    private TextView now;
+    private TextView now, soundStatus, meter;
     private EditText seed;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = new Runnable() {
@@ -44,7 +46,11 @@ public class SettingsActivity extends Activity {
         public void run() {
             String s = Native.now();
             now.setText(s.isEmpty() ? "обои ещё не запущены" : s);
-            ui.postDelayed(this, 1000);
+            soundStatus.setText("Звук: " + Sound.status());
+            float[] a = Native.audioLevels();
+            meter.setText("бас     " + bar(a[0]) + "\nсередина " + bar(a[1]) + "\nверх    " + bar(a[2])
+                    + "\nбит     " + bar(a[4]));
+            ui.postDelayed(this, 200);
         }
     };
 
@@ -192,6 +198,18 @@ public class SettingsActivity extends Activity {
         slider("Доля избранного", "favorites", 0, 1, 0.05f, "%.2f");
         check("Учиться: ★ и быстрый пропуск меняют шансы видов", "taste");
 
+        header("Звук");
+        root.addView(text("Басы раздувают сцену и толкают симуляции, биты дают вспышки и всплески, "
+                + "высокие — искры. Слушает, только пока обои видны на экране.", 13));
+        sound();
+        slider("Чувствительность", "sound_gain", 0.3f, 3f, 0.1f, "×%.1f");
+        slider("Сила реакции", "sound_react", 0, 2, 0.1f, "%.1f");
+        soundStatus = text("", 13);
+        root.addView(soundStatus);
+        meter = text("", 13);
+        meter.setTypeface(Typeface.MONOSPACE);
+        root.addView(meter);
+
         header("Касание и погода");
         slider("Сила касания", "touch", 0, 2, 0.1f, "%.1f");
         weather();
@@ -214,15 +232,18 @@ public class SettingsActivity extends Activity {
         }
     }
 
+    /* while this screen is open the wallpaper is hidden: listen here too, so the meter shows something */
     @Override
     protected void onResume() {
         super.onResume();
+        Sound.visible(this, true);
         ui.post(tick);
     }
 
     @Override
     protected void onPause() {
         ui.removeCallbacks(tick);
+        Sound.visible(this, false);
         super.onPause();
     }
 
@@ -313,6 +334,43 @@ public class SettingsActivity extends Activity {
         });
         row.addView(show, new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(row);
+    }
+
+    private static String bar(float v) {
+        int n = Math.max(0, Math.min(20, Math.round(v * 14)));
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < 20; i++) b.append(i < n ? '█' : '·');
+        return b.toString();
+    }
+
+    private void sound() {
+        String[] names = {"Выключен", "Что играет на телефоне (музыка, видео)", "Микрофон (звук вокруг)"};
+        RadioGroup g = new RadioGroup(this);
+        int cur = Math.round(Prefs.get(this, "sound"));
+        for (int i = 0; i < names.length; i++) {
+            RadioButton r = new RadioButton(this);
+            r.setText(names[i]);
+            r.setId(2000 + i);
+            g.addView(r);
+            if (i == cur) r.setChecked(true);
+        }
+        g.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int id) {
+                Prefs.put(SettingsActivity.this, "sound", id - 2000);
+                if (id != 2000 && !Sound.allowed(SettingsActivity.this) && Build.VERSION.SDK_INT >= 23)
+                    requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, AUDIO);
+                Sound.update(SettingsActivity.this);
+            }
+        });
+        root.addView(g);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        if (req != AUDIO) return;
+        if (Sound.allowed(this)) Sound.update(this);
+        else toast("Без разрешения на запись звука реакции на звук не будет");
     }
 
     private void weather() {

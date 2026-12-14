@@ -80,7 +80,7 @@ static void phone_defaults(Config *c) {
     c->r_cursor = 1.0f;
     c->r_window_events = 0.6f;
     c->r_desktops = 0;
-    c->audio = false;
+    c->audio = false;        /* until switched on in the settings: it needs a permission */
     c->music = false;
     c->ambient = false;
     c->physarum_agents = 160000;
@@ -88,6 +88,134 @@ static void phone_defaults(Config *c) {
     c->rd_steps = 8;
     c->weather_online = false;
     c->guard_min_scale = 0.25f;
+}
+
+/* ---------- sound ----------
+ * audio.c's analysis: a 1024-point FFT, three bands and a level, each divided
+ * by its own slowly falling peak, and a beat when the bass jumps. The samples
+ * come from Java: the Visualizer (what the phone plays, a 1024-sample snapshot
+ * ~20 times a second) or the microphone (a continuous stream). The time
+ * constants are in seconds, so both rates behave alike. */
+
+#define AN 1024
+
+typedef struct {
+    float bass, mid, treble, level;
+    float beat;
+    int beats;
+} AudioState;
+
+static pthread_mutex_t A = PTHREAD_MUTEX_INITIALIZER;
+static AudioState g_au;
+static float a_ring[AN];
+static float a_peak[4] = {1e-4f, 1e-4f, 1e-4f, 1e-4f}, a_sm[4], a_bass_avg, a_beat, a_last_bass, a_cool;
+static double a_last;
+static float a_gain = 1;
+
+static void fft(float *re, float *im, int n) {
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { float t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        float a = -2 * (float)M_PI / len;
+        float wr = cosf(a), wi = sinf(a);
+        for (int i = 0; i < n; i += len) {
+            float cr = 1, ci = 0;
+            for (int k = 0; k < len / 2; k++) {
+                float ur = re[i + k], ui = im[i + k];
+                float vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+                float vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+                re[i + k] = ur + vr; im[i + k] = ui + vi;
+                re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+                float t = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = t;
+            }
+        }
+    }
+}
+
+static float band(const float *mag, float rate, float f0, float f1) {
+    int a = (int)(f0 * AN / rate), b = (int)(f1 * AN / rate);
+    if (a < 1) a = 1;
+    if (b > AN / 2) b = AN / 2;
+    float s = 0;
+    for (int i = a; i < b; i++) s += mag[i];
+    return b > a ? s / (b - a) : 0;
+}
+
+/* n new samples at `rate` Hz; `floor` is the level below which it is silence */
+static void audio_feed(const float *x, int n, float rate, float floor_) {
+    if (n <= 0 || rate <= 0) return;
+    pthread_mutex_lock(&A);
+    double now = mono();
+    float dt = a_last > 0 ? (float)(now - a_last) : 0.01f;
+    if (dt > 0.5f) dt = 0.5f;
+    if (dt < 1e-3f) dt = 1e-3f;
+    a_last = now;
+    if (n >= AN) memcpy(a_ring, x + n - AN, sizeof a_ring);
+    else {
+        memmove(a_ring, a_ring + n, (AN - n) * sizeof(float));
+        memcpy(a_ring + AN - n, x, n * sizeof(float));
+    }
+    static float re[AN], im[AN], mag[AN / 2 + 1];
+    for (int i = 0; i < AN; i++) {
+        re[i] = a_ring[i] * (0.5f - 0.5f * cosf(2 * (float)M_PI * i / (AN - 1)));
+        im[i] = 0;
+    }
+    fft(re, im, AN);
+    for (int i = 0; i <= AN / 2; i++) mag[i] = sqrtf(re[i] * re[i] + im[i] * im[i]);
+    float v[4];
+    v[0] = band(mag, rate, 30, 160);
+    v[1] = band(mag, rate, 160, 2000);
+    v[2] = band(mag, rate, 2000, 12000);
+    int m = n < AN ? n : AN;
+    float rms = 0;
+    for (int i = AN - m; i < AN; i++) rms += a_ring[i] * a_ring[i];
+    v[3] = sqrtf(rms / m);
+    /* audio.c runs ~94 analyses a second; its per-step constants, per second */
+    float steps = dt * 94;
+    float fall = powf(0.9995f, steps);
+    bool quiet = v[3] < floor_;
+    for (int k = 0; k < 4; k++) {
+        a_peak[k] = fmaxf(a_peak[k] * fall, v[k]);
+        if (a_peak[k] < 1e-4f) a_peak[k] = 1e-4f;
+        float xk = fminf(v[k] / a_peak[k] * a_gain, 1.5f);
+        if (quiet) xk = 0;
+        float a = xk > a_sm[k] ? 1 - powf(0.5f, steps) : 1 - powf(0.88f, steps);
+        a_sm[k] += (xk - a_sm[k]) * a;
+    }
+    a_bass_avg += (a_sm[0] - a_bass_avg) * (1 - powf(0.95f, steps));
+    if (a_cool > 0) a_cool -= dt;
+    if (a_sm[0] > a_bass_avg * 1.35f + 0.08f && a_sm[0] > a_last_bass && a_cool <= 0 && !quiet) {
+        a_beat = 1;
+        g_au.beats++;
+        a_cool = 0.2f;
+    }
+    a_last_bass = a_sm[0];
+    a_beat *= powf(0.9f, steps);
+    g_au.bass = a_sm[0];
+    g_au.mid = a_sm[1];
+    g_au.treble = a_sm[2];
+    g_au.level = a_sm[3];
+    g_au.beat = a_beat;
+    pthread_mutex_unlock(&A);
+}
+
+/* the latest analysis; it fades to nothing when no samples come */
+static AudioState audio_get(void) {
+    pthread_mutex_lock(&A);
+    AudioState s = g_au;
+    double age = a_last > 0 ? mono() - a_last : 1e9;
+    pthread_mutex_unlock(&A);
+    if (age > 0.5) {
+        float k = age > 3 ? 0 : expf(-(float)(age - 0.5) * 2);
+        s.bass *= k; s.mid *= k; s.treble *= k; s.level *= k; s.beat *= k;
+    }
+    return s;
 }
 
 /* ---------- taste and favourites (files in the app's own directory) ---------- */
@@ -153,6 +281,8 @@ typedef struct {
     int wall_ver;
     float taste[MAX_KINDS];
     float flash;
+    AudioState au;
+    int beats_seen;
     float mouse[4];
     float bright, speedmul;
     Overlay *ov;
@@ -316,7 +446,9 @@ static float night_factor(const Config *c) {
     return 0;
 }
 
-static float frame_energy(Engine *e) { return e->f.energy * e->cfg.r_window_events; }
+static float frame_energy(Engine *e) {
+    return e->f.energy * e->cfg.r_window_events + e->au.level * e->cfg.r_audio_energy * 0.6f;
+}
 
 /* the finger: fwm's window tracks, smoothed the same way */
 static void touch_update(Engine *e, float dt) {
@@ -370,6 +502,13 @@ static void engine_step(Engine *e, double now, float dt) {
         }
         e->next_wander = now + 3 + rndf() * 5;
     }
+    if (c->audio) e->au = audio_get();
+    else memset(&e->au, 0, sizeof e->au);
+    if (e->au.beats != e->beats_seen) {
+        e->beats_seen = e->au.beats;
+        e->flash = 1;
+        f->energy += 0.25f * c->r_beat;
+    }
     e->flash *= expf(-dt * 6);
 
     float energy = frame_energy(e);
@@ -415,7 +554,13 @@ static void engine_frame(Engine *e, float dt) {
     in.react[3] = c->r_windows;
     in.side = e->f.side;
     in.bright = e->bright;
-    in.flash = e->flash;
+    in.audio[0] = e->au.bass;
+    in.audio[1] = e->au.mid;
+    in.audio[2] = e->au.treble;
+    in.audio[3] = e->au.level;
+    in.beat = e->au.beat * c->r_beat;
+    in.spark = e->au.treble * c->r_audio_treble;
+    in.flash = e->flash * c->r_beat;
     for (int i = 0; i < 3; i++) in.ambcol[i] = 0.5f;
     int n = e->trans ? 2 : 1;
     for (int s = 0; s < n; s++) {
@@ -819,6 +964,18 @@ JNIEXPORT void JNICALL JF(set)(JNIEnv *env, jclass cls, jstring jkey, jfloat v) 
     else if (!strcmp(k, "taste")) c->taste = v > 0.5f;
     else if (!strcmp(k, "favorites")) c->favorites = v;
     else if (!strcmp(k, "guard")) c->guard = v > 0.5f;
+    else if (!strcmp(k, "sound")) c->audio = v > 0.5f;   /* 0 off, 1 what plays, 2 microphone */
+    else if (!strcmp(k, "sound_react")) {
+        c->r_audio_energy = v;
+        c->r_audio_bass = v;
+        c->r_audio_treble = v;
+        c->r_beat = v;
+    }
+    else if (!strcmp(k, "sound_gain")) {
+        pthread_mutex_lock(&A);
+        a_gain = v;
+        pthread_mutex_unlock(&A);
+    }
     else if (!strcmp(k, "weather")) {
         static const char *m[] = {"off", "auto", "snow", "rain", "storm"};
         int i = (int)v;
@@ -921,6 +1078,22 @@ JNIEXPORT jstring JNICALL JF(now)(JNIEnv *env, jclass cls) {
     snprintf(b, sizeof b, "%s", g_now);
     pthread_mutex_unlock(&G);
     return (*env)->NewStringUTF(env, b);
+}
+
+/* samples from the Visualizer or the microphone, -1..1 */
+JNIEXPORT void JNICALL JF(audio)(JNIEnv *env, jclass cls, jfloatArray pcm, jint n, jfloat rate, jfloat floor_) {
+    float *x = (*env)->GetFloatArrayElements(env, pcm, NULL);
+    audio_feed(x, n, rate, floor_);
+    (*env)->ReleaseFloatArrayElements(env, pcm, x, JNI_ABORT);
+}
+
+/* bass, mid, treble, level, beat: for the meter in the settings */
+JNIEXPORT jfloatArray JNICALL JF(audioLevels)(JNIEnv *env, jclass cls) {
+    AudioState s = audio_get();
+    float v[5] = {s.bass, s.mid, s.treble, s.level, s.beat};
+    jfloatArray a = (*env)->NewFloatArray(env, 5);
+    (*env)->SetFloatArrayRegion(env, a, 0, 5, v);
+    return a;
 }
 
 /* "name|category" per kind; category: 0 abstract, 1 wallpaper, 2 simulation, 3 space */

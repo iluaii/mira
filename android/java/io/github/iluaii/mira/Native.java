@@ -25,6 +25,10 @@ final class Native {
     static native boolean showSeed(String seed);
     static native void show(String kind);
     static native String now();
+    /** samples -1..1 at rate Hz; below floor (RMS) it is silence */
+    static native void audio(float[] pcm, int n, float rate, float floor);
+    /** bass, mid, treble, level, beat */
+    static native float[] audioLevels();
     /** "name|category" per kind; 0 abstract, 1 wallpaper, 2 simulation, 3 space */
     static native String[] kinds();
 

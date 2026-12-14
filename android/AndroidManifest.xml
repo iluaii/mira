@@ -3,6 +3,10 @@
     package="io.github.iluaii.mira">
 
     <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- sound reaction, only when switched on in the settings -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
     <application

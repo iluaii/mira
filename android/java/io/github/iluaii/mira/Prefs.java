@@ -17,11 +17,13 @@ final class Prefs {
         "duration", "transition", "scale", "fps", "speed",
         "abstract", "wallpaper", "simulation", "space",
         "touch", "night", "taste", "weather", "piles", "guard", "favorites",
+        "sound", "sound_react", "sound_gain",
     };
     static final float[] DEFAULTS = {
         90, 6, 0.5f, 30, 1,
         1, 1, 0.7f, 0.8f,
         1, 1, 1, 1, 1, 1, 0.25f,
+        0, 1, 1,
     };
 
     private static boolean applied;

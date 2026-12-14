@@ -20,6 +20,7 @@ public class MiraWallpaper extends WallpaperService {
 
     class MiraEngine extends Engine {
         private long h;
+        private boolean shown;
         private long lastDown, lastMotion;
         private float lastX, lastY;
 
@@ -53,6 +54,10 @@ public class MiraWallpaper extends WallpaperService {
         @Override
         public void onVisibilityChanged(boolean visible) {
             Native.visible(h, visible);
+            if (visible != shown) {
+                shown = visible;
+                Sound.visible(MiraWallpaper.this, visible);
+            }
         }
 
         @Override
@@ -103,6 +108,10 @@ public class MiraWallpaper extends WallpaperService {
 
         @Override
         public void onDestroy() {
+            if (shown) {
+                shown = false;
+                Sound.visible(MiraWallpaper.this, false);
+            }
             if (h != 0) Native.destroy(h);
             h = 0;
             super.onDestroy();
