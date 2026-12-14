@@ -596,7 +596,7 @@ typedef struct {
     int ww, wh;
 } Inst;
 
-static void apply_shared(Engine *e, int cmd_seen[4], double now) {
+static void apply_shared(Engine *e, int cmd_seen[7], double now) {
     pthread_mutex_lock(&G);
     if (e->cfg_ver != g_cfg_ver) {
         e->cfg = g_cfg;
@@ -717,7 +717,9 @@ static void *render_main(void *arg) {
 
     for (;;) {
         pthread_mutex_lock(&I->mu);
+        bool waited = false;
         while (!I->quit && !I->visible) {
+            waited = true;
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += 1;
@@ -731,6 +733,15 @@ static void *render_main(void *arg) {
         if (quit) break;
         now = mono();
         if (now - last > 0.5) { last = now - 1.0 / 30; next_frame = now; }   /* back from hiding */
+        if (waited) {
+            /* while this one was hidden another (the preview in the settings) went on: carry on
+               from the scene it left, and do not replay the commands it already carried out */
+            pthread_mutex_lock(&G);
+            memcpy(cmd_seen, g_cmd, sizeof g_cmd);
+            uint64_t ls = g_last_seed;
+            pthread_mutex_unlock(&G);
+            if (ls && ls != e->seed[e->trans ? 1 : 0]) start_transition(e, ls, now);
+        }
 
         apply_shared(e, cmd_seen, now);
         if (e->cfg.scale != scale) { scale = gscale = e->cfg.scale; resized = true; }
