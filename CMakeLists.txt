@@ -27,7 +27,7 @@ foreach(name xdg-shell wlr-layer-shell-unstable-v1 ext-foreign-toplevel-list-v1 
 endforeach()
 
 add_executable(mira
-  src/main.c src/wl.c src/gfx.c src/gen.c src/fwm.c src/config.c src/png.c src/wall.c src/audio.c src/sim.c src/sim2.c src/weather.c src/music.c
+  src/main.c src/wl.c src/gfx.c src/gen.c src/fwm.c src/config.c src/png.c src/wall.c src/audio.c src/sim.c src/sim2.c src/weather.c src/visitor.c src/music.c
   ${PROTO_SRCS})
 target_include_directories(mira PRIVATE ${PROTO_OUT} src)
 target_link_libraries(mira PRIVATE PkgConfig::DEPS m pthread)

@@ -27,6 +27,7 @@
 #include "wall.h"
 #include "music.h"
 #include "weather.h"
+#include "visitor.h"
 #include "wl.h"
 
 static char **g_argv;
@@ -190,6 +191,8 @@ typedef struct {
     float ambw, ambcol[3], motion;
     float bright, speedmul;
     Overlay *ov;
+    Visitor *vis;
+    bool visit_now;
     Weather wx;
     float mpal[4][3], mlevel;
     uint64_t hist[64];
@@ -290,7 +293,7 @@ static int pick_kind(Engine *e) {
     for (int k = 0; k < gen_kind_count(); k++) {
         int cat = gen_kind_cat(k);
         float cw = cat == GEN_CAT_ABSTRACT ? e->cfg.w_abstract : cat == GEN_CAT_WALL ? e->cfg.w_wallpaper
-                 : cat == GEN_CAT_SIM ? e->cfg.w_simulation : e->cfg.w_space;
+                 : cat == GEN_CAT_SIM ? e->cfg.w_simulation : cat == GEN_CAT_SPACE ? e->cfg.w_space : e->cfg.w_labyrinth;
         if (gen_is_sim(k) && SIM_NEEDS_COMPUTE(sim_index(k)) && !e->g.es31) cw = 0;
         /* a group's share does not depend on how many kinds it has */
         w[k] = fmaxf(cw, 0) * fmaxf(e->cfg.family[k], 0) * (e->cfg.taste ? e->taste[k] : 1) / in_cat[cat];
@@ -458,6 +461,14 @@ static void engine_frame(Engine *e, float dt) {
         else gfx_draw_scene(&e->g, s, &in);
     }
     gfx_finish(&e->g, &in, e->trans);
+    /* paper visitors from the labyrinth, never over a labyrinth scene itself */
+    if (!e->vis) e->vis = visitor_create();
+    if (e->vis) {
+        if (e->visit_now) { visitor_start(e->vis, (float)e->g.w / e->g.h); e->visit_now = false; }
+        bool lab = gen_kind_cat(gen_seed_kind(e->seed[0])) == GEN_CAT_LAB ||
+                   (e->trans && gen_kind_cat(gen_seed_kind(e->seed[1])) == GEN_CAT_LAB);
+        visitor_draw(e->vis, &e->g, &in, e->live ? c->visitors : 0, !lab, dt);
+    }
     if (!e->no_weather) {
         if (!e->ov) e->ov = overlay_create();
         if (e->ov) overlay_draw(e->ov, &e->g, &in, &e->wx, c->weather_piles, dt);
@@ -716,6 +727,7 @@ static int run_live(Config *cfg) {
                 char b[64];
                 if (fgets(b, sizeof b, sf)) {
                     if (!strncmp(b, "prev", 4)) back = true;
+                    else if (!strncmp(b, "visit", 5)) { e->visit_now = true; fclose(sf); unlink(path); continue; }
                     else s = strtoull(b, NULL, 0);
                 }
                 fclose(sf);
@@ -955,14 +967,17 @@ static int set_output(const char *name) {
     return 0;
 }
 
-/* mira on/off KIND|abstract|wallpaper|simulation|space ... */
+/* mira on/off KIND|abstract|wallpaper|simulation|space|labyrinth ... */
 static int switch_kinds(int argc, char **argv, bool on) {
     int bad = 0;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         int rc = -2;
-        if (!strcmp(a, "abstract") || !strcmp(a, "wallpaper") || !strcmp(a, "simulation") || !strcmp(a, "space"))
+        if (!strcmp(a, "abstract") || !strcmp(a, "wallpaper") || !strcmp(a, "simulation") || !strcmp(a, "space") ||
+            !strcmp(a, "labyrinth"))
             rc = config_set("scenes", a, on ? "1.0" : "0");
+        else if (!strcmp(a, "visitors"))
+            rc = config_set("scenes", a, on ? "300" : "0");
         else
             for (int k = 0; k < gen_kind_count(); k++)
                 if (!strcmp(a, gen_kind_name(k))) rc = config_set("families", a, on ? "true" : "false");
@@ -970,7 +985,7 @@ static int switch_kinds(int argc, char **argv, bool on) {
         else if (rc != 0) { fprintf(stderr, "mira: cannot write %s\n", config_path()); return 1; }
         else printf("mira: %s %s\n", a, on ? "on" : "off");
     }
-    if (argc < 3) { fprintf(stderr, "usage: mira %s KIND|abstract|wallpaper|simulation|space ...\n", on ? "on" : "off"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: mira %s KIND|abstract|wallpaper|simulation|space|labyrinth ...\n", on ? "on" : "off"); return 2; }
     return bad ? 1 : 0;
 }
 
@@ -1000,8 +1015,8 @@ static uint64_t parse_kind_or_seed(const char *a) {
     for (int k = 0; k < gen_kind_count(); k++)
         if (!strcmp(a, gen_kind_name(k))) return gen_seed(k, rnd64());
     /* a group: any kind of it, chosen at random */
-    static const char *cats[] = {"abstract", "wallpaper", "simulation", "space"};
-    for (int c = 0; c < 4; c++)
+    static const char *cats[] = {"abstract", "wallpaper", "simulation", "space", "labyrinth"};
+    for (int c = 0; c < 5; c++)
         if (!strcmp(a, cats[c])) {
             int pick = -1, n = 0;
             for (int k = 0; k < gen_kind_count(); k++)
@@ -1011,9 +1026,12 @@ static uint64_t parse_kind_or_seed(const char *a) {
     return strtoull(a, NULL, 0);
 }
 
+static bool shot_visit;
+
 static int run_shot(Config *cfg, uint64_t seed, float secs, const char *out, int w, int h) {
     Engine *e = calloc(1, sizeof *e);
     if (offline_init(e, cfg, w, h, cfg->scale) != 0) return 1;
+    e->visit_now = shot_visit;
     e->wx = weather_now(cfg);
     engine_seed(e, seed);
     if (load_scene(e, 0, seed) != 0) return 1;
@@ -1152,7 +1170,8 @@ static void usage(void) {
            "  mira on KIND...      show them again\n"
            "  mira weather MODE    auto / snow / rain / storm / off / toggle\n"
            "  mira set SECTION KEY VALUE   change any setting from the shell\n"
-           "  mira shot [SEED|KIND] [-t SEC] [-o FILE] [-s WxH]   render offscreen to PNG\n"
+           "  mira shot [SEED|KIND] [-t SEC] [-o FILE] [-s WxH] [--visit]   render offscreen to PNG\n"
+           "  mira visit           a paper visitor from the labyrinth now (mira off visitors stops them)\n"
            "  mira record [now|SEED|KIND] [-t SEC] [-s WxH] [--phone] [--fps N] [-o FILE.mp4]\n"
            "                       record a scene to video (--phone = 1080x2400 portrait)\n"
            "  mira sheet [N] [SEED] [FILE] [KIND]                 contact sheet\n"
@@ -1176,6 +1195,13 @@ int main(int argc, char **argv) {
         runtime_path(path, sizeof path, "show");
         FILE *f = fopen(path, "w");
         if (f) { fputs("prev\n", f); fclose(f); }
+        return send_sig(SIGUSR1);
+    }
+    if (!strcmp(cmd, "visit")) {
+        char path[512];
+        runtime_path(path, sizeof path, "show");
+        FILE *f = fopen(path, "w");
+        if (f) { fputs("visit\n", f); fclose(f); }
         return send_sig(SIGUSR1);
     }
     if (!strcmp(cmd, "fav")) return send_sig(SIGUSR2);
@@ -1253,12 +1279,12 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "kinds")) {
         float t[MAX_KINDS];
         taste_load(t);
-        const char *cats[] = {"abstract", "wallpaper", "simulation", "space"};
+        const char *cats[] = {"abstract", "wallpaper", "simulation", "space", "labyrinth"};
         for (int k = 0; k < gen_kind_count(); k++)
         {
             int c = gen_kind_cat(k);
             float gw = c == GEN_CAT_ABSTRACT ? cfg.w_abstract : c == GEN_CAT_WALL ? cfg.w_wallpaper
-                     : c == GEN_CAT_SIM ? cfg.w_simulation : cfg.w_space;
+                     : c == GEN_CAT_SIM ? cfg.w_simulation : c == GEN_CAT_SPACE ? cfg.w_space : cfg.w_labyrinth;
             const char *st = cfg.family[k] <= 0 || gw <= 0 ? "off" : cfg.family[k] == 1 ? "on" : "on x";
             printf("%-13s %-10s %s", gen_kind_name(k), cats[c], st);
             if (!strcmp(st, "on x")) printf("%.2g", cfg.family[k]);
@@ -1275,6 +1301,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "-t") && i + 1 < argc) secs = strtof(argv[++i], NULL);
             else if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
             else if (!strcmp(argv[i], "-s") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &w, &h);
+            else if (!strcmp(argv[i], "--visit")) shot_visit = true;
             else seed = parse_kind_or_seed(argv[i]);
         }
         if (!seed) seed = gen_seed((int)(rnd64() % (uint64_t)gen_kind_count()), rnd64());

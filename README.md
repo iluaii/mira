@@ -37,6 +37,26 @@ granulation, sunspots and prominences, **aurora** over mountains or a lake, and
 **collision**: two galaxies of tens of thousands of stars meeting under real
 gravity, pulling out tidal tails and merging.
 
+**Labyrinth** is another group (`mira off labyrinth`): paper cut-out worlds
+in stop-motion. Every shape has a white paper rim, an ink edge and a drop
+shadow, moves on whole frames (6–12 a second) and twitches a little on each one,
+under halftone and paper grain. Lines of an invented script run along banners
+and walls. **collage** — flowers, eyes that look around and blink, scissors
+that snip, keys, clocks running at the wrong speed, butterflies, sweets
+drifting in three layers over a sunburst, a checkerboard, a spiral or a wall of
+writing, sometimes round a great turning flower with an eye; **garden** —
+thorny vines with roses under a paper sun, butterflies flapping over hedges;
+**sweets** — candies, lollipops and donuts on stripes and polka dots under
+dripping cream; **corridor** — an endless walk through doorways over a
+checkerboard floor, eyes watching from the dark.
+
+Now and then the labyrinth leaks: a paper **visitor** wanders over whatever
+else is on screen — a cut-out drifting across a nebula, a swarm of paper
+butterflies, an eye opening in the sky, petals falling — in the same
+stop-motion. About once in `[scenes] visitors` seconds (300); `mira off
+visitors` stops them, `mira visit` calls one now. They are drawn over the
+finished picture, so seeds keep their meaning.
+
 Over any scene there can be **weather**: snow that settles in drifts on the
 tops of the other monitor's windows and along the bottom, rain running down
 the glass and bending the picture, storms with lightning. `auto` follows the
@@ -100,9 +120,10 @@ mira outputs         # list monitors
 mira output NAME     # move mira to another monitor
 mira config          # write the commented config with every setting
 mira kinds           # every kind, on or off, and the learnt taste
-mira off ice planet  # never show these (also: abstract / wallpaper / simulation)
+mira off ice planet  # never show these (also: abstract / wallpaper / simulation / space / labyrinth)
 mira on ice          # show them again
 mira prev            # back to the scene before
+mira visit           # a paper visitor now (mira off visitors / on visitors)
 mira weather snow    # auto / snow / rain / storm / off / toggle
 mira set SECTION KEY VALUE                          # any setting from the shell
 mira record [now|SEED|KIND] [-t SEC] [-s WxH] [--phone] [-o FILE.mp4]
@@ -115,7 +136,7 @@ mira check [N]                                      # compile scenes, run sims
 
 `~/.config/mira/config.toml`; `mira config` writes it with a comment on every
 key. Sections: `[general]` (monitor, fps, render scale), `[scenes]` (timing,
-shares of abstract / wallpaper / simulation), `[families]` (a weight per
+shares of abstract / wallpaper / simulation / space / labyrinth), `[families]` (a weight per
 kind, 0 removes it), `[react]` (what drives what), `[audio]`, `[ambient]`,
 `[wallpaper]`, `[time]`, `[taste]`, `[sim]`, `[music]`, `[weather]`, `[guard]`.
 Every kind in `[families]` is a switch (`true` / `false`) or a weight. Edits apply within two seconds;
