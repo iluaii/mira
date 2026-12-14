@@ -120,3 +120,9 @@ kind, 0 removes it), `[react]` (what drives what), `[audio]`, `[ambient]`,
 `[wallpaper]`, `[time]`, `[taste]`, `[sim]`, `[music]`, `[weather]`, `[guard]`.
 Every kind in `[families]` is a switch (`true` / `false`) or a weight. Edits apply within two seconds;
 changing the monitor or the scale restarts mira on its own.
+
+## Android
+
+`android/` builds mira as a live wallpaper for phones (Android 7+, GLES 3):
+the same scenes, simulations and weather, with the finger in place of
+windows and the pointer. See [android/README.md](android/README.md).

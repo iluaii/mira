@@ -51,9 +51,7 @@ struct Sim {
 };
 
 static void cosine(R *r, float out[3], float t) {
-    static float a[3], b[3], c[3], d[3];
-    static int init;
-    if (!init) { init = 1; }
+    float a[3], b[3], c[3], d[3];
     for (int i = 0; i < 3; i++) { a[i] = rr(r, .45f, .6f); b[i] = rr(r, .35f, .5f); c[i] = 1; d[i] = rf(r); }
     for (int i = 0; i < 3; i++) out[i] = a[i] + b[i] * cosf(6.2831853f * (c[i] * t + d[i]));
 }

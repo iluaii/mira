@@ -46,7 +46,7 @@ static int ri(Rng *r, int a, int b) { return a + (int)(rnext(r) % (uint64_t)(b -
 static float rs(Rng *r) { return rf(r) < 0.5f ? -1.0f : 1.0f; }
 
 /* next drifting parameter slot */
-static int pk;
+static _Thread_local int pk;   /* android: preview and home screen render on two threads */
 static int P(void) { int k = pk; pk = (pk + 1) & 15; return k; }
 
 /* ---------- fixed shaders ---------- */

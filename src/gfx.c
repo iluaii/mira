@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __ANDROID__
 #include <wayland-egl.h>
+#endif
 
 GLuint gfx_compile(GLenum type, const char *src, char *err, size_t en) {
     GLuint s = glCreateShader(type);
@@ -98,13 +100,24 @@ static EGLContext make_context(Gfx *g, EGLConfig cfg) {
     if (c != EGL_NO_CONTEXT) { g->es31 = true; return c; }
     EGLint a30[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
     g->es31 = false;
-    return eglCreateContext(g->dpy, cfg, EGL_NO_CONTEXT, a30);
+    c = eglCreateContext(g->dpy, cfg, EGL_NO_CONTEXT, a30);
+    if (c != EGL_NO_CONTEXT) return c;
+    /* EGL without KHR_create_context: ask for "3" only */
+    EGLint a3[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    return eglCreateContext(g->dpy, cfg, EGL_NO_CONTEXT, a3);
 }
 
+#ifdef __ANDROID__
+int gfx_init_wayland(Gfx *g, struct wl_display *d, struct wl_egl_window *win, bool alpha) {
+    memset(g, 0, sizeof *g);
+    (void)d;
+    g->dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+#else
 int gfx_init_wayland(Gfx *g, struct wl_display *d, struct wl_egl_window *win, bool alpha) {
     memset(g, 0, sizeof *g);
     PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
     g->dpy = gpd ? gpd(EGL_PLATFORM_WAYLAND_KHR, d, NULL) : eglGetDisplay((EGLNativeDisplayType)d);
+#endif
     if (g->dpy == EGL_NO_DISPLAY || !eglInitialize(g->dpy, NULL, NULL)) { fprintf(stderr, "mira: no EGL display\n"); return -1; }
     eglBindAPI(EGL_OPENGL_ES_API);
     EGLint attr[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
@@ -117,7 +130,11 @@ int gfx_init_wayland(Gfx *g, struct wl_display *d, struct wl_egl_window *win, bo
     g->surf = eglCreateWindowSurface(g->dpy, g->cfg, (EGLNativeWindowType)win, NULL);
     if (g->surf == EGL_NO_SURFACE) { fprintf(stderr, "mira: no EGL surface\n"); return -1; }
     eglMakeCurrent(g->dpy, g->surf, g->surf, g->ctx);
+#ifdef __ANDROID__
+    eglSwapInterval(g->dpy, 1);
+#else
     eglSwapInterval(g->dpy, 0);
+#endif
     return common_init(g);
 }
 
