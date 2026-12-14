@@ -13,7 +13,8 @@ typedef struct {
     float fps, scale, opacity, speed;
     /* [scenes] */
     float idle, duration, transition;
-    float w_abstract, w_wallpaper, w_simulation, w_space;
+    float w_abstract, w_wallpaper, w_simulation, w_space, w_labyrinth;
+    float visitors;
     float favorites;
     uint64_t seed;
     /* [families] — per-kind weight, indexed like gen_kind_name() */

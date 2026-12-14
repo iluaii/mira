@@ -185,7 +185,8 @@ enum {
 /* simulations are kinds too, after the shader families */
 /* new kinds go at the end, so saved seeds keep their meaning */
 enum { K_SLIME = F_COUNT, K_REACTION, K_FLUID, K_LENIA, K_LIFE, K_FLOCK, K_SAND,
-       K_NEBULA, K_GALAXY, K_MIRA, K_SUN, K_AURORA, K_COLLIDE, K_COUNT };
+       K_NEBULA, K_GALAXY, K_MIRA, K_SUN, K_AURORA, K_COLLIDE,
+       K_COLLAGE, K_GARDEN, K_SWEETS, K_CORRIDOR, K_COUNT };
 #define F_ABSTRACT F_GLASS
 static const char *family_names[F_COUNT] = {
     "warp", "voronoi", "julia", "kifs", "waves", "gyroid", "repeat",
@@ -194,12 +195,14 @@ static const char *family_names[F_COUNT] = {
     "glass", "ice", "blackhole", "melt", "kaleido-wall", "mosaic", "shatter", "chroma", "planet", "spill"
 };
 static const char *sim_names[K_COUNT - F_COUNT] = {"slime", "reaction", "fluid", "lenia", "life", "flock", "sand",
-                                                   "nebula", "galaxy", "mira", "sun", "aurora", "collision"};
+                                                   "nebula", "galaxy", "mira", "sun", "aurora", "collision",
+                                                   "collage", "garden", "sweets", "corridor"};
 
 static int iswall(int f) { return f >= F_GLASS && f < F_COUNT; }
 static int isspace_(int f) { return f >= K_NEBULA && f <= K_AURORA; }
 /* families that return a colour rather than a field to colourise */
-static int retcol(int f) { return iswall(f) || isspace_(f); }
+static int islab(int f) { return f >= K_COLLAGE && f <= K_CORRIDOR; }
+static int retcol(int f) { return iswall(f) || isspace_(f) || islab(f); }
 static int kind_is_sim(int k) { return (k >= K_SLIME && k <= K_SAND) || k == K_COLLIDE; }
 
 /* a sky full of stars with a few bright ones, shared by the space families */
@@ -246,6 +249,162 @@ static void expr(Sb *b, Rng *r, int depth) {
     default: sbf(b, "tanh("); expr(b, r, d); sbf(b, "*%.3f)", rr(r, 1, 3)); break;
     }
 }
+
+/* ---------- labyrinth: paper cut-out collage worlds ---------- */
+
+/* stop-motion paper theatre: everything is a cut-out with a paper rim and a
+   drop shadow, moved on whole frames, with halftone and grain over it.
+   Six palettes: bg1, bg2, then four cut-out colours. */
+static const float lab_pals[6][18] = {
+    {.08f, .02f, .03f, .55f, .05f, .08f, .85f, .08f, .12f, .06f, .04f, .05f, .95f, .88f, .72f, .9f, .68f, .2f},  /* crimson */
+    {.98f, .78f, .85f, .75f, .92f, .88f, 1, .55f, .7f, .5f, .85f, .7f, .7f, .6f, .95f, .3f, .15f, .12f},          /* pastel */
+    {.78f, .66f, .48f, .45f, .32f, .22f, .15f, .45f, .45f, .7f, .25f, .12f, .12f, .08f, .06f, .92f, .86f, .7f},    /* sepia */
+    {.95f, .9f, .1f, .9f, .1f, .6f, .1f, .8f, .9f, .06f, .05f, .08f, .97f, .97f, .95f, .4f, .1f, .7f},            /* acid */
+    {.05f, .07f, .2f, .25f, .35f, .7f, .95f, .85f, .4f, .9f, .3f, .4f, .95f, .95f, .98f, .3f, .8f, .85f},         /* night */
+    {.2f, .3f, .15f, .6f, .7f, .4f, .8f, .15f, .2f, .95f, .9f, .75f, .1f, .12f, .08f, .95f, .6f, .7f},            /* moss */
+};
+
+#define LAB_LIB \
+    "float PX,tS,FR;\n" \
+    "float sdBox(vec2 p,vec2 b){vec2 d=abs(p)-b;return length(max(d,0.))+min(max(d.x,d.y),0.);}\n" \
+    "float sdSeg(vec2 p,vec2 a,vec2 b){vec2 pa=p-a,ba=b-a;float h=clamp(dot(pa,ba)/dot(ba,ba),0.,1.);return length(pa-ba*h);}\n" \
+    "float sdEll(vec2 p,vec2 r){return (length(p/r)-1.)*min(r.x,r.y);}\n" \
+    "float dot2(vec2 v){return dot(v,v);}\n" \
+    "float sdHeart(vec2 p){p.x=abs(p.x);if(p.y+p.x>1.)return sqrt(dot2(p-vec2(.25,.75)))-.35355;" \
+    "return sqrt(min(dot2(p-vec2(0.,1.)),dot2(p-.5*max(p.x+p.y,0.))))*sign(p.x-p.y);}\n" \
+    /* an eye blinks now and then, on whole frames */ \
+    "float blink(float h){return 1.+step(.9,h21(vec2(floor(tS*1.7),h*61.)))*7.;}\n" \
+    /* 0 rose 1 flower 2 star 3 heart 4 butterfly 5 eye 6 scissors 7 key 8 candy 9 lollipop 10 donut 11 clock */ \
+    "float shape(vec2 p,int k,float h){float a=atan(p.y,p.x),r=length(p);\n" \
+    " if(k==0)return r-.42;\n" \
+    " if(k==1){float n=floor(5.+h*4.);return (r-.27-.17*abs(cos(a*n*.5)))*.75;}\n" \
+    " if(k==2){float n=floor(5.+h*3.);return (r-.17-.29*pow(abs(cos(a*n*.5)),5.))*.55;}\n" \
+    " if(k==3)return sdHeart(p*1.9+vec2(0.,.5))/1.9;\n" \
+    " if(k==4){float fl=.25+.75*abs(sin(tS*(5.+h*4.)+h*30.));vec2 q=vec2(abs(p.x)/fl,p.y);\n" \
+    "  float d=min(sdEll(rot(-.5)*(q-vec2(.2,.1)),vec2(.22,.15)),sdEll(rot(.6)*(q-vec2(.14,-.13)),vec2(.13,.09)))*fl;\n" \
+    "  return min(d,sdEll(p,vec2(.035,.2)));}\n" \
+    " if(k==5){p.y*=blink(h);return max(length(p-vec2(0.,-.3))-.48,length(p-vec2(0.,.3))-.48);}\n" \
+    " if(k==6){float o=.15+.17*abs(sin(tS*3.+h*9.));float d=9.;\n" \
+    "  for(int s=0;s<2;s++){vec2 q=rot(s==0?o:-o)*p;d=min(d,sdEll(q-vec2(.13,0.),vec2(.29,.04)));\n" \
+    "   d=min(d,abs(length(q-vec2(-.27,s==0?.06:-.06))-.08)-.025);}return d;}\n" \
+    " if(k==7)return min(min(abs(length(p-vec2(-.26,0.))-.1)-.04,sdBox(p-vec2(.07,0.),vec2(.25,.03))),\n" \
+    "  min(sdBox(p-vec2(.27,-.07),vec2(.03,.06)),sdBox(p-vec2(.16,-.06),vec2(.025,.045))));\n" \
+    " if(k==8){vec2 q=vec2(abs(p.x)-.18,p.y);return min(r-.2,max(max(-q.x,q.x-.19),abs(q.y)-(.03+q.x*.85)));}\n" \
+    " if(k==9)return min(length(p-vec2(0.,.12))-.28,sdBox(p-vec2(0.,-.3),vec2(.022,.15)));\n" \
+    " if(k==10)return abs(r-.26)-.14;\n" \
+    " return r-.4;}\n" \
+    /* what is drawn on a cut-out */ \
+    "vec3 detail(vec3 c,vec2 p,int k,float h){float r=length(p),a=atan(p.y,p.x);\n" \
+    " if(k==0){float s=sin(a+r*36.-h*20.);c=mix(c,c*.3,smoothstep(.5,.85,s)*smoothstep(.4,.33,r));}\n" \
+    " else if(k==1){c=mix(c,CC[int(h*3.7)],smoothstep(.12,.1,r));c=mix(c,INK,smoothstep(.015,0.,abs(r-.11)));}\n" \
+    " else if(k==4){vec2 q=vec2(abs(p.x),p.y);c=mix(c,PAPER,smoothstep(.055,.04,length(q-vec2(.21,.12))));\n" \
+    "  c=mix(c,INK,smoothstep(.03,.02,length(q-vec2(.21,.12))));}\n" \
+    " else if(k==5){p.y*=blink(h);vec2 g=(h22(vec2(floor(tS*.9+h*5.),h*99.))-.5)*vec2(.34,.1);\n" \
+    "  vec2 e=p-g;float er=length(e);vec3 ir=mix(CC[int(h*3.7)],PAPER,.15)*(.75+.35*sin(atan(e.y,e.x)*24.));\n" \
+    "  c=mix(PAPER,ir,smoothstep(.16,.15,er));c=mix(c,INK,smoothstep(.07,.06,er));\n" \
+    "  c=mix(c,PAPER,smoothstep(.028,.018,length(e-vec2(.045,.045))));}\n" \
+    " else if(k==8||k==9){vec2 q=k==9?p-vec2(0.,.12):p;float rq=length(q);\n" \
+    "  float s=step(.5,fract(atan(q.y,q.x)/TAU*(k==9?1.:5.)+rq*(k==9?9.:3.)));\n" \
+    "  c=mix(c,PAPER,s*step(rq,k==9?.28:.2)*.85);}\n" \
+    " else if(k==10){float ic=step(abs(r-.26),.1+.025*sin(a*7.+h*9.));c=mix(c,CC[int(h*3.7)],ic);\n" \
+    "  vec2 sp=vec2(a*8./TAU,r*14.);vec2 si=floor(sp);vec2 sf=fract(sp)-.5;\n" \
+    "  c=mix(c,CC[int(h21(si)*3.99)],ic*step(abs((rot(h21(si+1.)*6.)*sf).x),.06)*step(abs((rot(h21(si+1.)*6.)*sf).y),.25)*step(.5,h21(si+2.)));}\n" \
+    " else if(k==11){c=mix(c,PAPER,.7);for(int i=0;i<12;i++){vec2 d=vec2(cos(float(i)*.5236),sin(float(i)*.5236));\n" \
+    "   c=mix(c,INK,smoothstep(.02,.008,sdSeg(p,d*.31,d*.36)));}\n" \
+    "  float sg=h>.5?1.:-1.;float h1=tS*(.4+h)*sg,h2=-tS*(5.+h*9.);\n" \
+    "  c=mix(c,INK,smoothstep(.025,.01,sdSeg(p,vec2(0.),vec2(sin(h1),cos(h1))*.2)));\n" \
+    "  c=mix(c,CC[0],smoothstep(.016,.006,sdSeg(p,vec2(0.),vec2(sin(h2),cos(h2))*.3)));}\n" \
+    " return c;}\n" \
+    "vec3 pat(vec2 p,float h,vec3 a,vec3 b){int m=int(h*6.);\n" \
+    " if(m==1)return mix(a,b,step(.5,fract((p.x+p.y)*7.)));\n" \
+    " if(m==2)return mix(a,b,step(length(fract(p*9.)-.5),.2));\n" \
+    " if(m==3){vec2 g=floor(p*6.);return mix(a,b,mod(g.x+g.y,2.));}\n" \
+    " return a;}\n" \
+    "float grain(vec2 p){return .92+.08*vnoise(p*uRes.y*.4)+.05*(vnoise(p*vec2(45.,4.))-.5);}\n" \
+    /* lay a cut-out: shadow, white paper rim, the colour, an ink edge */ \
+    "void cut(inout vec3 col,float d,float ds,vec3 fc,float rim){\n" \
+    " col*=1.-.5*smoothstep(PX*4.,-PX*4.,ds-rim);\n" \
+    " col=mix(col,PAPER*grain(vec2(d*9.,ds*7.)+fc.xy),smoothstep(PX,-PX,d-rim));\n" \
+    " col=mix(col,fc,smoothstep(PX,-PX,d));\n" \
+    " col=mix(col,INK,smoothstep(PX*1.8,PX*.3,abs(d))*.8);}\n" \
+    /* an invented script: strokes between the nodes of a 3x3 grid */ \
+    "float glyph(vec2 g,float s){float d=9.;\n" \
+    " for(int i=0;i<4;i++){float fi=float(i);\n" \
+    "  vec2 a=floor(vec2(h21(vec2(s,fi+.3)),h21(vec2(fi+.7,s)))*2.999)-1.;\n" \
+    "  vec2 b=floor(vec2(h21(vec2(s+fi,7.1)),h21(vec2(9.3,s-fi)))*2.999)-1.;\n" \
+    "  vec2 A=a*vec2(.26,.34),B=b*vec2(.26,.34);d=min(d,a==b?abs(length(g-A)-.09):sdSeg(g,A,B));}\n" \
+    " return d;}\n" \
+    "float script(vec2 p,float sz,float sd){vec2 q=p/sz;if(abs(q.y)>.5)return 0.;float cx=floor(q.x);\n" \
+    " float s=h21(vec2(cx,sd));if(s<.14)return 0.;vec2 g=vec2(fract(q.x)-.5,q.y)*vec2(1.3,1.);\n" \
+    " return smoothstep(.075+PX/sz,.075,glyph(g,floor(s*97.)+sd));}\n" \
+    /* comic halftone in the darks, grain, a flicker per frame */ \
+    "vec3 post(vec3 c,vec2 p){vec2 q=rot(.785)*p*HS;vec2 f=fract(q)-.5;float l=luma(c);\n" \
+    " float dt=smoothstep(.03,-.03,length(f)-sqrt(max(1.-l*1.3,0.))*.5);\n" \
+    " c=mix(c,c*(1.-dt*.65),HT);return c*grain(p)*(.95+.05*h11(FR*.13));}\n" \
+    "void stopmo(){PX=2.4/uRes.y;FR=floor(uT*FPS);tS=FR/FPS*SPD;}\n"
+
+/* one sheet of drifting cut-outs: a grid, at most one per cell, each boiling a little on every frame */
+#define LAB_LAYER \
+    "vec3 layer(vec3 col,vec2 p,float cs,vec2 vel,float L,float dens){\n" \
+    " vec2 q=p/cs+vel*tS+vec2(L*17.3,L*5.1);vec2 id=floor(q);vec2 f=fract(q)-.5;\n" \
+    " float h=h21(id+L*7.1);if(h>dens)return col;\n" \
+    " float h2=h21(id+3.3+L),h3=h21(id+9.1+L);\n" \
+    " vec2 o=(h22(id+L)-.5)*.18+(h22(id+FR*1.37)-.5)*.012*(1.+uBeat*uReact.x*3.);\n" \
+    " float sc=(.45+.2*h2)*(1.+uAudio.x*uReact.x*.06);\n" \
+    " float an=(h3-.5)*1.4+sin(tS*(.4+h2)+h*20.)*.35;\n" \
+    " int k=pick(h3,L);vec2 sh=vec2(.05,-.07);\n" \
+    " vec2 lp=rot(an)*(f-o)/sc,ls=rot(an)*(f-o-sh)/sc;float s=sc*cs;\n" \
+    " float d=shape(lp,k,h)*s,ds=shape(ls,k,h)*s;if(min(d,ds)>.02)return col;\n" \
+    " int ci=int(h2*3.99);vec3 fc=pat(lp,fract(h*7.),CC[ci],CC[(ci+1+int(h*2.99))-((ci+1+int(h*2.99))/4)*4]);\n" \
+    " fc=detail(fc,lp,k,h)*grain(lp*s);cut(col,d,ds,fc,.012);return col;}\n"
+
+static void emit_lab_head(Sb *b, Rng *r, const int *pals, int npal) {
+    const float *c = lab_pals[pals[ri(r, 0, npal - 1)]];
+    sbf(b, "const vec3 BG1=vec3(%.3f,%.3f,%.3f),BG2=vec3(%.3f,%.3f,%.3f);\n", c[0], c[1], c[2], c[3], c[4], c[5]);
+    sbf(b, "const vec3 CC[4]=vec3[4](vec3(%.3f,%.3f,%.3f),vec3(%.3f,%.3f,%.3f),vec3(%.3f,%.3f,%.3f),vec3(%.3f,%.3f,%.3f));\n",
+        c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15], c[16], c[17]);
+    sbf(b, "const vec3 PAPER=vec3(.96,.93,.85),INK=vec3(.05,.04,.05);\n");
+    sbf(b, "const float FPS=%.2f,SPD=%.3f,HT=%.3f,HS=%.2f;\n", rr(r, 6, 12), rr(r, 0.5f, 1.0f), rr(r, 0.2f, 0.6f),
+        rr(r, 70, 130));
+    sbf(b, "%s", LAB_LIB);
+}
+
+/* ---------- visitors: cut-outs that wander over any scene ---------- */
+
+int gen_lab_palettes(void) { return 6; }
+const float *gen_lab_palette(int i) { return lab_pals[i % 6]; }
+
+const char *gen_visitor_src =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "out vec4 o;\n"
+    "uniform vec2 uRes;\n"
+    "uniform float uT,uA,uBright;\n"
+    "uniform vec3 CC[4];\n"
+    "uniform vec4 uObj[8];\n"   /* x, y in p space, size, angle */
+    "uniform vec4 uKnd[8];\n"   /* shape, hash */
+    "uniform int uN;\n"
+    "const float PI=3.14159265,TAU=6.2831853;\n"
+    "mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,s,-s,c);}\n"
+    "float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}\n"
+    NOISE_LIB
+    "vec2 h22(vec2 p){vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yzx+33.33);return fract((p3.xx+p3.yz)*p3.zy);}\n"
+    "float luma(vec3 c){return dot(c,vec3(.299,.587,.114));}\n"
+    "const vec3 PAPER=vec3(.96,.93,.85),INK=vec3(.05,.04,.05);\n"
+    "const float FPS=8.,SPD=1.,HT=0.,HS=100.;\n"
+    LAB_LIB
+    "void over(inout vec4 acc,vec3 c,float a){acc=vec4(c*a,a)+acc*(1.-a);}\n"
+    "void main(){stopmo();vec2 p=(gl_FragCoord.xy*2.-uRes)/uRes.y;vec4 acc=vec4(0.);\n"
+    " for(int i=0;i<8;i++){if(i>=uN)break;vec4 ob=uObj[i];float s=ob.z;\n"
+    "  if(s<=0.||length(p-ob.xy)>s*.75+.08)continue;\n"
+    "  int k=int(uKnd[i].x);float h=uKnd[i].y;mat2 m=rot(ob.w);vec2 sh=vec2(.03,-.045)*(.5+s);\n"
+    "  vec2 lp=m*(p-ob.xy)/s,ls=m*(p-ob.xy-sh)/s;float d=shape(lp,k,h)*s,ds=shape(ls,k,h)*s;float rim=.01;\n"
+    "  int ci=int(h*3.99);vec3 fc=pat(lp,fract(h*7.),CC[ci],CC[(ci+1)%4]);fc=detail(fc,lp,k,h)*grain(lp*s);\n"
+    "  over(acc,vec3(0.),.45*smoothstep(PX*4.,-PX*4.,ds-rim));\n"
+    "  over(acc,PAPER*grain(vec2(d*9.,ds*7.)),smoothstep(PX,-PX,d-rim));\n"
+    "  over(acc,fc,smoothstep(PX,-PX,d));\n"
+    "  over(acc,INK,smoothstep(PX*1.8,PX*.3,abs(d))*.8);}\n"
+    " acc.rgb*=uBright;o=acc*uA;}\n";
 
 static void emit_family(Sb *b, Rng *r, int fam) {
     switch (fam) {
@@ -832,6 +991,123 @@ static void emit_family(Sb *b, Rng *r, int fam) {
         sbf(b, " return col;}\n");
         break;
     }
+    case K_COLLAGE: {
+        static const int pl[] = {0, 1, 2, 3, 4, 5};
+        emit_lab_head(b, r, pl, 6);
+        sbf(b, "int pick(float h,float L){return int(h*11.99);}\n%s", LAB_LAYER);
+        int bg = ri(r, 0, 3);
+        sbf(b, "vec3 base(vec2 p){stopmo();p+=(h22(vec2(FR,1.))-.5)*.004;\n"
+               " vec2 c=vec2(sin(tS*.05)*.4,cos(tS*.04)*.2);vec2 d=p-c;float a=atan(d.y,d.x),r=length(d);vec3 col;\n");
+        if (bg == 0) /* sunburst */
+            sbf(b, " col=mix(BG1,BG2,step(.5,fract(a/TAU*%d.+tS*.03)))*(1.1-r*.35);\n", ri(r, 8, 20));
+        else if (bg == 1) /* a turning, breathing checkerboard */
+            sbf(b, " vec2 q=rot(tS*.03)*p*(%.3f+sin(tS*.1));q+=sin(q.yx*1.3+tS*.2)*.3;vec2 g=floor(q);\n"
+                   " col=mix(BG1,BG2,mod(g.x+g.y,2.))*(1.1-r*.3);\n", rr(r, 3, 6));
+        else if (bg == 2) /* a wall of writing */
+            sbf(b, " col=mix(PAPER,BG2,.35)*(1.05-r*.25);float lh=%.3f;vec2 q=p+vec2(tS*.02,0.);float row=floor(q.y/lh);\n"
+                   " col=mix(col,INK,script(vec2(q.x+row*.37,fract(q.y/lh)*lh-lh*.5),lh*.7,row)*.55);\n", rr(r, 0.07f, 0.12f));
+        else /* a spiral to fall into */
+            sbf(b, " col=mix(BG1,BG2,step(.5,fract(a/TAU*%d.+log(r+.01)*%.3f-tS*.06)));\n", ri(r, 2, 6), rr(r, 1.5f, 3));
+        if (rf(r) < 0.6f) /* a great flower with an eye, slowly turning */
+            sbf(b, " {float R=%.3f;vec2 q=rot(tS*.05)*(p-c)/R;vec2 qs=rot(tS*.05)*(p-c-vec2(.04,-.06))/R;\n"
+                   "  cut(col,shape(q,1,.7)*R,shape(qs,1,.7)*R,pat(q,.3,CC[0],CC[1]),.015);\n"
+                   "  vec2 e=(p-c)/(R*.45);cut(col,shape(e,5,.37)*R*.45,shape(e-vec2(.05,-.08),5,.37)*R*.45,detail(PAPER,e,5,.37),.01);}\n",
+                rr(r, 0.4f, 0.7f));
+        sbf(b, " col=layer(col,p,1.15,vec2(.05,.02),0.,%.3f);\n"
+               " col=layer(col,p,.72,vec2(-.08,.03),1.,%.3f);\n"
+               " col=layer(col,p,.44,vec2(.1,-.06),2.,%.3f);\n",
+            rr(r, 0.35f, 0.6f), rr(r, 0.35f, 0.55f), rr(r, 0.3f, 0.5f));
+        if (rf(r) < 0.6f) /* a paper banner of writing across the picture */
+            sbf(b, " {vec2 q=rot(%.3f+sin(tS*.07)*.05)*(p-vec2(0.,%.3f));float d=sdBox(q,vec2(3.,.055));\n"
+                   "  float ds=sdBox(q-vec2(.02,-.03),vec2(3.,.055));vec3 fc=mix(PAPER,INK,script(q+vec2(tS*.12,0.),.09,3.));\n"
+                   "  cut(col,d,ds,fc,.0);}\n",
+                rr(r, -0.35f, 0.35f), rr(r, -0.6f, 0.6f));
+        sbf(b, " return post(col,p);}\n");
+        break;
+    }
+    case K_GARDEN: {
+        static const int pl[] = {0, 2, 5, 4};
+        emit_lab_head(b, r, pl, 4);
+        sbf(b, "int pick(float h,float L){return h<.75?4:(h<.9?2:5);}\n%s", LAB_LAYER);
+        float sx = rr(r, -0.8f, 0.8f), sy = rr(r, 0.25f, 0.6f);
+        sbf(b,
+            "float vine(float x,float i){return -.55+i*.32+.13*sin(x*(1.3+i*.4)+i*2.1+sin(tS*.25+i)*.3)+.04*sin(x*4.1+i);}\n"
+            "vec3 base(vec2 p){stopmo();p+=(h22(vec2(FR,1.))-.5)*.004;vec2 sun=vec2(%.3f,%.3f);vec2 d=p-sun;\n"
+            " vec3 col=mix(BG2,BG1,smoothstep(-1.,1.2,p.y))*(.88+.12*step(.5,fract(atan(d.y,d.x)/TAU*%d.+tS*.01)));\n"
+            " {float R=%.3f;vec2 q=rot(tS*.02)*d/R;cut(col,shape(q,%d,.5)*R,shape(q-vec2(.06,-.08),%d,.5)*R,mix(CC[3],PAPER,.4),.015);}\n"
+            " {float hh=-.2+.2*fbm(vec2(p.x*1.4+7.,1.));float e=p.y-hh;cut(col,e,e+.025,mix(BG1,CC[2],.5)*.8,.01);}\n"
+            " col=layer(col,p,.6,vec2(.07,.04),1.,%.3f);\n"
+            " for(int i=0;i<3;i++){float fi=float(i);float cv=vine(p.x,fi);float dy=p.y-cv;\n"
+            "  float u=p.x*13.;float cl=floor(u);float fx=(fract(u)-.5)/13.;float sd=mod(cl,2.)*2.-1.;float ly=dy*sd-.012;\n"
+            "  float th=max(abs(fx)-.02*(1.-ly/.05),-ly)*.8;float dv=min(abs(dy)-.012,th);\n"
+            "  cut(col,dv,dv+.008,CC[2]*.7,.006);\n"
+            "  float RS=.42;float rc=(floor(p.x/RS+fi*.3)+.5-fi*.3)*RS;float hr=h21(vec2(floor(p.x/RS+fi*.3),fi));\n"
+            "  if(hr<.75){float rr_=.18+.12*hr;vec2 rp=vec2(rc,vine(rc,fi)+(hr-.35)*.08);\n"
+            "   vec2 lf=rot(1.+hr*3.)*(p-rp-vec2(rr_*.6,-rr_*.35));float dl=sdEll(lf,vec2(rr_*.45,rr_*.19));cut(col,dl,dl+.01,mix(vec3(.2,.42,.18),CC[2],.25)*(.8+.4*step(abs((rot(1.+hr*3.)*lf).y),.004)),.006);\n"
+            "   vec2 q=rot(tS*.3*(hr-.35)+hr*9.)*(p-rp)/rr_;float dr=shape(q,0,hr)*rr_;\n"
+            "   cut(col,dr,dr+.012,detail(CC[int(hr*1.99)],q,0,hr),.008);}}\n"
+            " {float hh=-.82+.12*fbm(vec2(p.x*2.6+3.,4.))+.05*sin(p.x*9.);float e=p.y-hh;cut(col,e,e+.03,INK*1.5+CC[2]*.15,.012);}\n"
+            " col=layer(col,p,.38,vec2(-.11,.06),2.,%.3f);\n"
+            " return post(col,p);}\n",
+            sx, sy, ri(r, 16, 32), rr(r, 0.18f, 0.32f), rf(r) < 0.5f ? 0 : 11, 0, rr(r, 0.15f, 0.3f), rr(r, 0.12f, 0.25f));
+        break;
+    }
+    case K_SWEETS: {
+        static const int pl[] = {1, 1, 3, 4};
+        emit_lab_head(b, r, pl, 4);
+        sbf(b, "int pick(float h,float L){int s[6]=int[6](8,9,10,3,2,1);return s[int(h*5.99)];}\n%s", LAB_LAYER);
+        sbf(b,
+            "vec3 base(vec2 p){stopmo();p+=(h22(vec2(FR,1.))-.5)*.004;\n"
+            " vec3 col=mix(BG1,BG2,step(.5,fract((p.x+p.y)*%.3f+tS*.05)));\n"
+            " vec2 dq=rot(.3)*p*%.3f+vec2(tS*.04,0.);col=mix(col,PAPER,step(length(fract(dq)-.5),.17)*.55);\n"
+            " col=layer(col,p,1.,vec2(.04,-.05),0.,%.3f);\n"
+            " col=layer(col,p,.62,vec2(-.07,-.03),1.,%.3f);\n"
+            " {float yb=.74+.04*sin(p.x*3.+tS*.2);float w=.13;float cx=floor(p.x/w);float fx=(fract(p.x/w)-.5)*w;\n"
+            "  float h=h21(vec2(cx,5.));float L=h*.38*(.55+.45*sin(tS*.2+h*6.));float hw=.026+h*.02;\n"
+            "  float dd=min(yb-p.y,min(max(abs(fx)-hw,max(p.y-yb,yb-L-p.y)),length(vec2(fx,p.y-(yb-L)))-hw));\n"
+            "  float fs=fx-.015;float ds=min(yb-.02-p.y,min(max(abs(fs)-hw,max(p.y+.02-yb,yb-L-p.y-.02)),length(vec2(fs,p.y+.02-(yb-L)))-hw));\n"
+            "  cut(col,dd,ds,mix(PAPER,CC[0],.25),.008);}\n"
+            " {float e=p.y-(-.78+.06*abs(sin(p.x*9.+tS*.1)));vec3 fc=mix(CC[1],CC[0],step(.5,fract(p.y*14.)));cut(col,e,e+.03,fc,.012);}\n"
+            " col=layer(col,p,.36,vec2(.09,.05),2.,%.3f);\n"
+            " return post(col,p);}\n",
+            rr(r, 2.5f, 5), rr(r, 3.5f, 7), rr(r, 0.35f, 0.55f), rr(r, 0.35f, 0.5f), rr(r, 0.25f, 0.45f));
+        break;
+    }
+    case K_CORRIDOR: {
+        static const int pl[] = {0, 2, 3, 4, 5};
+        emit_lab_head(b, r, pl, 5);
+        sbf(b, "int pick(float h,float L){return h<.7?5:(h<.85?11:6);}\n%s", LAB_LAYER);
+        int arch = ri(r, 0, 2);
+        sbf(b,
+            "vec3 base(vec2 p){stopmo();p+=(h22(vec2(FR,1.))-.5)*.004;\n"
+            " float hz=%.3f,camh=.75,W=%.3f,H=%.3f,DZ=%.3f,tr=tS*%.3f;p*=rot(sin(tS*.13)*%.3f);\n"
+            " vec2 v=p-vec2(0.,hz-.15);float a=atan(v.y,v.x),r=length(v);\n"
+            " vec3 vd=mix(BG1*.25,BG2,exp(-r*1.8))*(.85+.15*step(.5,fract(a/TAU*%d.-tS*.04+log(r+.01)*.5)));vec3 col=vd;\n"
+            " col=layer(col,p,.5,vec2(.03,.0),3.,%.3f);\n"
+            " if(p.y<hz){float z=camh/(hz-p.y);vec2 w=vec2(p.x*z,z+tr);vec2 g=floor(w*%.3f);\n"
+            "  vec3 fl=mix(CC[2],CC[1],mod(g.x+g.y,2.));col=mix(fl,col,1.-exp(-z*.18));}\n"
+            " float ph=fract(tr/DZ);\n"
+            " for(int i=7;i>=0;i--){float fi=float(i);float z=(fi+1.-ph)*DZ;if(z<.12)continue;float ix=floor(tr/DZ)+fi;\n"
+            "  vec2 q=(p-vec2(0.,hz))*z;vec2 c=vec2(0.,-camh+H);float iw=W-.18,ih=H-.18;\n",
+            rr(r, -0.1f, 0.25f), rr(r, 0.75f, 1.1f), rr(r, 0.9f, 1.3f), rr(r, 0.9f, 1.6f), rr(r, 0.5f, 1.2f),
+            rr(r, 0.02f, 0.08f), ri(r, 10, 24), rr(r, 0.2f, 0.4f), rr(r, 1.2f, 2.5f));
+        if (arch == 0)
+            sbf(b, "  float din=sdBox(q-vec2(0.,-camh+ih),vec2(iw,ih));\n");
+        else if (arch == 1)
+            sbf(b, "  float din=min(sdBox(q-vec2(0.,-camh+ih*.7),vec2(iw,ih*.7)),length(q-vec2(0.,-camh+ih*1.4))-iw);\n");
+        else
+            sbf(b, "  float din=mod(ix,2.)<1.?sdBox(q-vec2(0.,-camh+ih),vec2(iw,ih)):"
+                   "min(sdBox(q-vec2(0.,-camh+ih*.7),vec2(iw,ih*.7)),length(q-vec2(0.,-camh+ih*1.4))-iw);\n");
+        sbf(b,
+            "  float d=max(sdBox(q-c,vec2(W,H+.2)),-din)/z;float ds=max(sdBox(q-c-vec2(.05,-.05)*z,vec2(W,H+.2)),-din)/z;\n"
+            "  if(min(d,ds)>.03)continue;\n"
+            "  float hi=h21(vec2(ix,2.));vec3 fc=pat(q,hi,CC[int(hi*3.99)],CC[int(h21(vec2(ix,3.))*3.99)]);\n"
+            "  if(d<0.){vec2 lq=q-vec2(0.,c.y+H+.1);fc=mix(fc,INK,script(lq+vec2(ix*3.7,0.),.16,ix)*step(abs(lq.y),.08));\n"
+            "  }\n"
+            "  fc=mix(fc,vd,1.-exp(-z*.16));cut(col,d,ds,fc,.01/z+.002);}\n"
+            " return post(col,p);}\n");
+        break;
+    }
     case F_STARS:
     default: {
         sbf(b,
@@ -990,6 +1266,7 @@ const char *gen_kind_name(int k) { return k < F_COUNT ? family_names[k] : sim_na
 int gen_kind_shader_space(int k) { return isspace_(k); }
 int gen_kind_cat(int k) {
     if (isspace_(k) || k == K_COLLIDE) return GEN_CAT_SPACE;
+    if (islab(k)) return GEN_CAT_LAB;
     return kind_is_sim(k) ? GEN_CAT_SIM : (iswall(k) ? GEN_CAT_WALL : GEN_CAT_ABSTRACT);
 }
 int gen_is_sim(int k) { return kind_is_sim(k); }
@@ -1072,6 +1349,7 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
     else if (fam == F_MELT) nops = rf(&rb) < 0.4f ? 1 : 0;
     else if (fam == F_PLANET || fam == F_SPILL) nops = 0;
     else if (isspace_(fam)) nops = rf(&rb) < 0.15f ? 1 : 0;
+    else if (islab(fam)) nops = rf(&rb) < 0.3f ? 1 : 0;
     else if (iswall(fam)) nops = rf(&rb) < 0.2f ? 1 : 0;
     int ops[3];
     for (int i = 0; i < nops; i++) {
@@ -1123,6 +1401,8 @@ char *gen_scene(uint64_t seed, SceneInfo *info) {
     else if (fam == F_MELT) { fbm = 0; fb = rr(&rd, 0.92f, 0.975f); }
     else if (fam == F_SPILL) { fbm = 0; fb = rr(&rd, 0.5f, 0.8f); }
     else if (isspace_(fam)) { fbm = 0; fb = rr(&rd, 0, 0.25f); }
+    /* stop-motion: every frame stands on its own */
+    else if (islab(fam)) { fbm = 0; fb = 0; }
     else if (iswall(fam)) { fbm = 0; fb = rf(&rd) < 0.6f ? 0 : rr(&rd, 0.05f, 0.3f); }
     else if (is3d(fam)) { fbm = rf(&rd) < 0.3f ? 1 : 0; fb = rr(&rd, 0.0f, 0.35f); }
     else if (isfine(fam)) { fbm = 0; fb = rr(&rd, 0, 0.45f); }

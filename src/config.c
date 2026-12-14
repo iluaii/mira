@@ -44,6 +44,8 @@ static const Opt opts[] = {
     F("scenes", "wallpaper", w_wallpaper, "1.0", "weight of scenes built on the wallpaper (ice, glass, black hole...)"),
     F("scenes", "simulation", w_simulation, "0.7", "weight of live simulations (slime mould, reaction-diffusion, fluid)"),
     F("scenes", "space", w_space, "0.8", "weight of space scenes (nebulae, galaxies, the star Mira, the sun, aurora, colliding galaxies)"),
+    F("scenes", "labyrinth", w_labyrinth, "0.6", "weight of labyrinth scenes (paper cut-out collage worlds: collage, rose garden, sweets, corridor of doors)"),
+    F("scenes", "visitors", visitors, "300", "paper cut-outs from the labyrinth wander over other scenes about once in this many seconds; 0 = never (mira off visitors)"),
     F("scenes", "favorites", favorites, "0.25", "chance a rotation shows one of your favourites (`mira fav`)"),
     {"scenes", "seed", T_U64, offsetof(Config, seed), 0, "0", "first scene; 0 = random"},
 
@@ -287,7 +289,7 @@ int config_write_template(const char *path) {
             for (int k = 0; k < gen_kind_count(); k++) {
                 if (gen_kind_cat(k) != cat) {
                     cat = gen_kind_cat(k);
-                    fprintf(f, "# %s\n", cat == 0 ? "abstract" : cat == 1 ? "on the wallpaper" : cat == 2 ? "simulations" : "space");
+                    fprintf(f, "# %s\n", cat == 0 ? "abstract" : cat == 1 ? "on the wallpaper" : cat == 2 ? "simulations" : cat == 3 ? "space" : "labyrinth");
                 }
                 fprintf(f, "%s = true\n", gen_kind_name(k));
             }
