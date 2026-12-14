@@ -59,7 +59,7 @@ static uint8_t *g_wall;           /* RGBA, top row first */
 static int g_wall_w, g_wall_h, g_wall_ver;
 static float g_pal[4][3] = {{.05f, .04f, .07f}, {.30f, .22f, .35f}, {.93f, .55f, .30f}, {.95f, .93f, .90f}};
 static char g_dir[512] = ".";
-static int g_cmd[6];              /* counters: next, fav, prev, show, shake, mutate */
+static int g_cmd[7];              /* counters: next, fav, prev, show, shake, mutate, random */
 static int g_mut;                 /* which gene the last mutate changes */
 static uint64_t g_show;           /* seed for "show" */
 static char g_now[320];
@@ -457,11 +457,27 @@ static void apply_shared(Engine *e, int cmd_seen[4], double now) {
         e->cfg = g_cfg;
         e->cfg_ver = g_cfg_ver;
     }
-    int cmd[6];
+    int cmd[7];
     memcpy(cmd, g_cmd, sizeof cmd);
     uint64_t show = g_show;
     int mut = g_mut;
     pthread_mutex_unlock(&G);
+    if (cmd[6] != cmd_seen[6]) {   /* random: any kind that is switched on, all equally likely, a fresh seed */
+        cmd_seen[6] = cmd[6];
+        int ok[MAX_KINDS], n = 0;
+        for (int k = 0; k < gen_kind_count(); k++) {
+            if (e->cfg.family[k] <= 0) continue;
+            if (gen_is_sim(k) && SIM_NEEDS_COMPUTE(gen_sim_index(k)) && !e->g.es31) continue;
+            ok[n++] = k;
+        }
+        if (n == 0)
+            for (int k = 0; k < gen_kind_count(); k++) ok[n++] = k;
+        /* something else than what is on screen, when there is a choice */
+        int cur = gen_seed_kind(e->seed[e->trans ? 1 : 0]);
+        int k = ok[rnd64() % n];
+        for (int tries = 0; k == cur && n > 1 && tries < 16; tries++) k = ok[rnd64() % n];
+        start_transition(e, gen_seed(k, rnd64()), now);
+    }
     if (cmd[4] != cmd_seen[4]) {   /* shake the numbers: new targets for all sixteen, and haste */
         cmd_seen[4] = cmd[4];
         for (int i = 0; i < 16; i++) e->PT[i] = rndf();
@@ -517,7 +533,7 @@ static void *render_main(void *arg) {
     pthread_mutex_lock(&G);
     e->cfg = g_cfg;
     e->cfg_ver = g_cfg_ver;
-    int cmd_seen[6];
+    int cmd_seen[7];
     memcpy(cmd_seen, g_cmd, sizeof cmd_seen);
     uint64_t resume = g_last_seed;
     pthread_mutex_unlock(&G);
@@ -849,9 +865,9 @@ JNIEXPORT void JNICALL JF(setWall)(JNIEnv *env, jclass cls, jintArray px, jint w
     pthread_mutex_unlock(&G);
 }
 
-/* 0 next, 1 favourite, 2 previous, 4 shake the numbers */
+/* 0 next, 1 favourite, 2 previous, 4 shake the numbers, 6 a random scene */
 JNIEXPORT void JNICALL JF(command)(JNIEnv *env, jclass cls, jint c) {
-    if (c < 0 || c > 4 || c == 3) return;
+    if (c < 0 || c > 6 || c == 3 || c == 5) return;
     pthread_mutex_lock(&G);
     g_cmd[c]++;
     pthread_mutex_unlock(&G);

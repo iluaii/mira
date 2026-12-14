@@ -87,6 +87,9 @@ public class SettingsActivity extends Activity {
         row.addView(button("★ Нравится", cmd(1)), weight());
         row.addView(button("Дальше ▶", cmd(0)), weight());
         root.addView(row);
+        root.addView(button("🎲 Случайная сцена", cmd(6)));
+        root.addView(text("«Дальше» учитывает веса групп, ★ и избранное; «Случайная» — любой включённый вид "
+                + "с равным шансом и совершенно новый seed.", 12));
 
         root.addView(text("Поменять в текущей сцене:", 13));
         LinearLayout row3 = new LinearLayout(this);

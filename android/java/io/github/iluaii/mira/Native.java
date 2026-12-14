@@ -17,7 +17,7 @@ final class Native {
     static native void destroy(long h);
     static native void set(String key, float value);
     static native void setWall(int[] argb, int w, int h, float[] pal);
-    /** 0 next, 1 favourite, 2 previous, 4 shake the numbers */
+    /** 0 next, 1 favourite, 2 previous, 4 shake the numbers, 6 a random scene */
     static native void command(int c);
     /** new value for one gene: 0 formula, 1 bending, 2 colour, 3 behaviour, 4 all but the kind */
     static native void mutate(int gene);
